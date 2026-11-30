@@ -1547,10 +1547,27 @@ class State:
         """Verify a phone's signed offer, and unlock only if policy allows.
 
         Two signatures and one fresh counter: the node's, over the offer, and
-        the phone's, over a challenge built from it. With ``proximity_enabled``
-        off this verifies and reports without touching the lock — the PoC runs
-        that way until the family flips the switch.
+        the phone's, over a challenge built from it. Every refusal is logged
+        with its reason and the presence that decided it — a refusal before the
+        replay row leaves no other trace.
         """
+        device_id = str(device["id"])
+        person = device.get("person")
+        now = time.time()
+        presence = self.store.presence(now=now).get(str(person or ""), {})
+        home = presence.get("state") == "home"
+
+        def refuse(reason: str) -> None:
+            _LOGGER.info(
+                "proximity: refused device=%s reason=%s presence=%s/%s stale=%s",
+                device_id,
+                reason,
+                presence.get("state"),
+                presence.get("source"),
+                presence.get("stale"),
+            )
+            raise HTTPException(403, reason)
+
         door_arg = str(payload.get("door") or "")
         door = self.cfg.door(door_arg) or self.cfg.door_by_lock_entity(door_arg)
         if door is None:
@@ -1566,18 +1583,17 @@ class State:
 
         node = self.store.node(door_id.hex())
         if node is None:
-            raise HTTPException(403, proximity.UNKNOWN_NODE)
+            refuse(proximity.UNKNOWN_NODE)
         if not node["enabled"]:
-            raise HTTPException(403, proximity.NODE_DISABLED)
+            refuse(proximity.NODE_DISABLED)
         if not offer.verify_node(str(node["pubkey"])):
-            raise HTTPException(403, proximity.BAD_NODE_SIGNATURE)
+            refuse(proximity.BAD_NODE_SIGNATURE)
 
-        device_id = str(device["id"])
         key = self.store.device_key(device_id)
         if not key:
-            raise HTTPException(403, proximity.UNKNOWN_DEVICE_KEY)
+            refuse(proximity.UNKNOWN_DEVICE_KEY)
         if not offer.verify_device(key, device_id):
-            raise HTTPException(403, proximity.BAD_DEVICE_SIGNATURE)
+            refuse(proximity.BAD_DEVICE_SIGNATURE)
 
         allowed = device.get("doors")
         if allowed:
@@ -1588,23 +1604,14 @@ class State:
             except ValueError:
                 allowed_doors = []
             if door.id not in allowed_doors:
-                raise HTTPException(403, proximity.DOOR_NOT_ALLOWED)
+                refuse(proximity.DOOR_NOT_ALLOWED)
 
-        now = time.time()
         epoch_hex = offer.epoch.hex()
         if not self.store.remember_offer(
             door_id.hex(), epoch_hex, offer.counter, device_id, accepted=False, ts=now
         ):
-            raise HTTPException(403, proximity.REPLAY)
+            refuse(proximity.REPLAY)
 
-        person = device.get("person")
-        home = bool(
-            person
-            and self.store.presence(now=now)
-            .get(str(person), {})
-            .get("state")
-            == "home"
-        )
         reason = proximity.decide(
             hour=datetime.now().astimezone().hour,
             now=now,
@@ -1624,11 +1631,17 @@ class State:
             self.store.mark_offer(
                 door_id.hex(), epoch_hex, offer.counter, accepted=False, reason=reason
             )
-            raise HTTPException(403, reason)
+            refuse(reason)
 
         if not self.cfg.proximity_enabled:
             self.store.mark_offer(
                 door_id.hex(), epoch_hex, offer.counter, accepted=False, reason="dry_run"
+            )
+            _LOGGER.info(
+                "proximity: dry run door=%s device=%s counter=%s",
+                door.id,
+                device_id,
+                offer.counter,
             )
             return {
                 "ok": True,
@@ -1638,6 +1651,15 @@ class State:
             }
 
         self.store.mark_offer(door_id.hex(), epoch_hex, offer.counter, accepted=True)
+        _LOGGER.info(
+            "proximity: unlock door=%s device=%s person=%s counter=%s presence=%s/%s",
+            door.id,
+            device_id,
+            person,
+            offer.counter,
+            presence.get("state"),
+            presence.get("source"),
+        )
         result = await self.do_action(door.id, "unlock", device)
         return {
             "ok": bool(result.get("ok")),
@@ -2429,6 +2451,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             # "the read path is behind" the same way /health can.
             "last_event_at": state.store.last_event_at(),
             "relay": {"online": True, "apns": state.apns.live},
+            # Whether the house has turned proximity unlock on. The app only
+            # runs its approach monitor when it is true.
+            "proximity": cfg.proximity_enabled,
         }
 
     # -- energy: the cheapest hours (opt-in module) -------------------------

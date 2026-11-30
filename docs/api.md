@@ -668,6 +668,10 @@ POST /proximity/unlock { door, counter, node_epoch, node_nonce,
   before policy runs, so a refused offer cannot be retried.
 - `proximity_enabled: false` (the default) verifies and answers `dry_run: true`
   without touching the lock.
+- Every refusal is logged with its reason and the presence that decided it
+  (`presence=<state>/<source> stale=<bool>`), because a refusal before the
+  replay row leaves no other trace. `/state` carries `proximity: true|false`
+  so the app only runs its approach monitor when the house has it on.
 
 ## Event object
 
