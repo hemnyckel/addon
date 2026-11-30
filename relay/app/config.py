@@ -34,6 +34,10 @@ class Door:
     close_button: str | None = None
     stop_button: str | None = None
     pulse_button: str | None = None        # "kör vidare" mellan givarna
+    # En närvarogivare utanför dörren (t.ex. kamerans persondetektor). Är den
+    # satt måste den vara "on" för att närhetsupplåsning ska ske — och kravet
+    # gäller bara den här dörren, så en dörr utan kamera är opåverkad.
+    presence_entity: str | None = None
     # Påminnelse när porten stått öppen för länge, och en kamera att visa.
     # 0/None = använd det globala värdet; negativt = av för den här dörren.
     open_alert_minutes: int | None = None

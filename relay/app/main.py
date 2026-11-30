@@ -1612,18 +1612,34 @@ class State:
         ):
             refuse(proximity.REPLAY)
 
+        # A configured presence entity outranks the node's own sensor: a camera
+        # outside the door sees someone *outside*, which is what "at the door"
+        # means — and standing in the hall no longer counts.
+        door_presence = offer.presence
+        require_presence = self.cfg.proximity_require_presence
+        if door.presence_entity:
+            camera = await self.ha.entity_state(door.presence_entity)
+            door_presence = 1 if camera == "on" else 0
+            require_presence = True
+            if door_presence == 0:
+                _LOGGER.info(
+                    "proximity: %s is %s — not unlocking on the phone alone",
+                    door.presence_entity,
+                    camera,
+                )
+
         reason = proximity.decide(
             hour=datetime.now().astimezone().hour,
             now=now,
             last_accepted=self.store.last_proximity_unlock(device_id, door_id.hex()),
             person_home=home,
-            presence=offer.presence,
+            presence=door_presence,
             policy=proximity.Policy(
                 window_from=self.cfg.proximity_window_from,
                 window_to=self.cfg.proximity_window_to,
                 rate_seconds=self.cfg.proximity_rate_seconds,
                 require_home=self.cfg.proximity_require_home,
-                require_presence=self.cfg.proximity_require_presence,
+                require_presence=require_presence,
             ),
         )
         self.store.prune_proximity(now - self.cfg.proximity_cache_seconds)

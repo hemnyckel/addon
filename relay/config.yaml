@@ -1,5 +1,5 @@
 name: "Hemnyckel"
-version: "0.10.23"
+version: "0.10.24"
 slug: "hemnyckel"
 description: "Hemnyckel-reläet: lokala låshändelser till Apple-notiser, och appens åtgärder tillbaka till Home Assistant."
 url: "https://github.com/hemnyckel/addon"
@@ -140,6 +140,10 @@ schema:
       close_button: str?
       stop_button: str?
       pulse_button: str?
+      # En närvarogivare utanför dörren (t.ex. kamerans persondetektor).
+      # Är den satt måste den vara "on" för att närhetsupplåsning ska ske —
+      # och kravet gäller bara den här dörren.
+      presence_entity: str?
       # påminnelse när porten stått öppen för länge, och en kamera att visa
       open_alert_minutes: int?
       snapshot_entity: str?

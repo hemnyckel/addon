@@ -191,6 +191,17 @@ def run(state: State, body: dict, device: dict) -> dict:
     return asyncio.run(state.proximity_unlock(body, device))
 
 
+class FakeHa:
+    # Only the one call the presence gate makes.
+    def __init__(self, state: str | None) -> None:
+        self.state = state
+        self.seen: list[str] = []
+
+    async def entity_state(self, entity_id: str) -> str | None:
+        self.seen.append(entity_id)
+        return self.state
+
+
 class TestUnlock:
     def test_dry_run_verifies_without_touching_the_lock(self, setup) -> None:
         state, node_key, device_key, door_id, device = setup
@@ -226,6 +237,22 @@ class TestUnlock:
         with pytest.raises(HTTPException) as err:
             run(state, payload(node_key, device_key, door_id), device)
         assert err.value.detail == proximity.NOT_HOME
+
+    def test_a_door_with_a_camera_needs_someone_outside(self, setup, cfg) -> None:
+        state, node_key, device_key, door_id, device = setup
+        cfg.doors[0].presence_entity = "binary_sensor.door_person"
+        state.ha = FakeHa("off")  # type: ignore[assignment]
+        with pytest.raises(HTTPException) as err:
+            run(state, payload(node_key, device_key, door_id), device)
+        assert err.value.detail == proximity.PRESENCE_ABSENT
+        assert state.ha.seen == ["binary_sensor.door_person"]  # type: ignore[attr-defined]
+
+    def test_the_camera_opens_the_gate_when_it_sees_someone(self, setup, cfg) -> None:
+        state, node_key, device_key, door_id, device = setup
+        cfg.doors[0].presence_entity = "binary_sensor.door_person"
+        state.ha = FakeHa("on")  # type: ignore[assignment]
+        result = run(state, payload(node_key, device_key, door_id, counter=2), device)
+        assert result["dry_run"] is True
 
     def test_enabled_unlocks_and_then_rate_limits(self, setup, cfg) -> None:
         state, node_key, device_key, door_id, device = setup

@@ -668,6 +668,10 @@ POST /proximity/unlock { door, counter, node_epoch, node_nonce,
   before policy runs, so a refused offer cannot be retried.
 - `proximity_enabled: false` (the default) verifies and answers `dry_run: true`
   without touching the lock.
+- A door may name a `presence_entity` (a camera's person detector). When it
+  does, that entity must be `on` for an unlock — per door, so a door without
+  a camera is unaffected. This is what makes "at the door" mean *outside*
+  the door.
 - Every refusal is logged with its reason and the presence that decided it
   (`presence=<state>/<source> stale=<bool>`), because a refusal before the
   replay row leaves no other trace. `/state` carries `proximity: true|false`
