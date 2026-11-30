@@ -254,6 +254,14 @@ class TestUnlock:
         result = run(state, payload(node_key, device_key, door_id, counter=2), device)
         assert result["dry_run"] is True
 
+    def test_rssi_samples_are_kept_and_bounded(self, setup) -> None:
+        state, _node_key, _device_key, _door_id, _device = setup
+        stored = state.store.add_rssi("dev", "node", [(-60, 1.0), (-55, 2.0), (0, 3.0)])
+        assert stored == 2  # the zero is not a measurement
+        state.store.prune_rssi(1.5)
+        rows = state.store._db.execute("SELECT rssi FROM rssi_samples").fetchall()  # noqa: SLF001
+        assert [r[0] for r in rows] == [-55]
+
     def test_enabled_unlocks_and_then_rate_limits(self, setup, cfg) -> None:
         state, node_key, device_key, door_id, device = setup
         cfg.proximity_enabled = True

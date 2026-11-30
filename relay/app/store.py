@@ -238,6 +238,16 @@ class Store:
                 PRIMARY KEY (door_id, node_epoch, counter)
             );
             CREATE INDEX IF NOT EXISTS idx_proximity_ts ON proximity_offers(ts);
+            -- Signal strength samples from a phone walking a route, so a
+            -- threshold can be chosen from data instead of from a guess.
+            CREATE TABLE IF NOT EXISTS rssi_samples (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id TEXT NOT NULL,
+                node TEXT,
+                rssi INTEGER NOT NULL,
+                ts REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_rssi_ts ON rssi_samples(ts);
             -- A person's stable identity, separate from the display name. The
             -- name is authoritative for display; the opaque id is what the
             -- avatar and its photo file hang off, so a rename never detaches
@@ -1072,6 +1082,28 @@ class Store:
 
     def prune_proximity(self, before: float) -> None:
         self._db.execute("DELETE FROM proximity_offers WHERE ts < ?", (before,))
+        self._db.commit()
+
+    def add_rssi(
+        self, device_id: str, node: str | None, samples: list[tuple[int, float]]
+    ) -> int:
+        """Keep a phone's walking samples; they are a measurement, not state."""
+        rows = [
+            (device_id, node, int(rssi), float(ts))
+            for rssi, ts in samples[:500]
+            if -120 < int(rssi) < 0
+        ]
+        if not rows:
+            return 0
+        self._db.executemany(
+            "INSERT INTO rssi_samples (device_id, node, rssi, ts) VALUES (?, ?, ?, ?)",
+            rows,
+        )
+        self._db.commit()
+        return len(rows)
+
+    def prune_rssi(self, before: float) -> None:
+        self._db.execute("DELETE FROM rssi_samples WHERE ts < ?", (before,))
         self._db.commit()
 
     def remove_device(self, device_id: str) -> None:

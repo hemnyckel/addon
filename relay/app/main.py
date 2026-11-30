@@ -2395,6 +2395,23 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         state.store.set_device_key(str(device["id"]), pubkey)
         return {"ok": True}
 
+    @api.post("/rssi")
+    async def report_rssi(
+        payload: dict[str, Any], device: dict = Depends(require_device)
+    ) -> dict[str, Any]:
+        """A phone's walking samples: for choosing a signal threshold."""
+        samples: list[tuple[int, float]] = []
+        for item in (payload.get("samples") or [])[:500]:
+            try:
+                samples.append((int(item["rssi"]), float(item["ts"])))
+            except (KeyError, TypeError, ValueError):
+                continue
+        stored = state.store.add_rssi(
+            str(device["id"]), str(payload.get("node") or "") or None, samples
+        )
+        state.store.prune_rssi(time.time() - 7 * 24 * 3600)
+        return {"ok": True, "stored": stored}
+
     @api.get("/nodes")
     async def list_nodes(device: dict = Depends(require_device)) -> dict[str, Any]:
         if device.get("role") == "guest":
