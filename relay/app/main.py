@@ -1551,6 +1551,7 @@ class State:
         with its reason and the presence that decided it — a refusal before the
         replay row leaves no other trace.
         """
+        received = time.monotonic()
         device_id = str(device["id"])
         person = device.get("person")
         now = time.time()
@@ -1559,12 +1560,13 @@ class State:
 
         def refuse(reason: str) -> None:
             _LOGGER.info(
-                "proximity: refused device=%s reason=%s presence=%s/%s stale=%s",
+                "proximity: refused device=%s reason=%s presence=%s/%s stale=%s prep=%.2fs",
                 device_id,
                 reason,
                 presence.get("state"),
                 presence.get("source"),
                 presence.get("stale"),
+                time.monotonic() - received,
             )
             raise HTTPException(403, reason)
 
@@ -1642,7 +1644,11 @@ class State:
                 require_presence=require_presence,
             ),
         )
-        self.store.prune_proximity(now - self.cfg.proximity_cache_seconds)
+        # Deleting on every request is a commit per unlock for nothing: the
+        # cache only needs trimming now and then.
+        if now - getattr(self, "_last_proximity_prune", 0.0) > 300:
+            self.store.prune_proximity(now - self.cfg.proximity_cache_seconds)
+            self._last_proximity_prune = now
         if reason is not None:
             self.store.mark_offer(
                 door_id.hex(), epoch_hex, offer.counter, accepted=False, reason=reason
@@ -1668,7 +1674,8 @@ class State:
 
         self.store.mark_offer(door_id.hex(), epoch_hex, offer.counter, accepted=True)
         _LOGGER.info(
-            "proximity: unlock door=%s device=%s person=%s counter=%s presence=%s/%s rssi=%s",
+            "proximity: unlock door=%s device=%s person=%s counter=%s presence=%s/%s "
+            "rssi=%s prep=%.2fs",
             door.id,
             device_id,
             person,
@@ -1676,6 +1683,7 @@ class State:
             presence.get("state"),
             presence.get("source"),
             payload.get("rssi"),
+            time.monotonic() - received,
         )
         started = time.monotonic()
         result = await self.do_action(door.id, "unlock", device)
