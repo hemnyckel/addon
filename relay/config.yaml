@@ -1,5 +1,5 @@
 name: "Hemnyckel"
-version: "0.10.21"
+version: "0.10.22"
 slug: "hemnyckel"
 description: "Hemnyckel-reläet: lokala låshändelser till Apple-notiser, och appens åtgärder tillbaka till Home Assistant."
 url: "https://github.com/hemnyckel/addon"
@@ -74,6 +74,21 @@ options:
   mqtt_port: 1883
   mqtt_user: ""
   mqtt_password: ""
+  # Närhetsupplåsning: telefonen signerar dörrnodens offert och reläet
+  # verifierar två signaturer innan det rör låset. Av tills en nod är
+  # registrerad — med den av verifierar endpointen och svarar "dry_run"
+  # utan att öppna något.
+  proximity_enabled: false
+  # Lokala timmar då närhetsupplåsning är tillåten (from <= timme < to).
+  proximity_window_from: 6
+  proximity_window_to: 23
+  # Minsta tid mellan två accepterade upplåsningar för samma telefon och dörr.
+  proximity_rate_seconds: 30
+  # Kräv att personen är hemma enligt reläets närvaro (geofence/WiFi).
+  proximity_require_home: true
+  # Kräv att noden ser en kropp vid dörren (mmWave). Lämna av tills sensorn
+  # finns: utan den rapporterar noden "unknown", vilket inte är samtycke.
+  proximity_require_presence: false
   doors: []
 schema:
   ha_url: str
@@ -103,6 +118,12 @@ schema:
   mqtt_port: port
   mqtt_user: str
   mqtt_password: password
+  proximity_enabled: bool
+  proximity_window_from: int
+  proximity_window_to: int
+  proximity_rate_seconds: float
+  proximity_require_home: bool
+  proximity_require_presence: bool
   doors:
     - id: str
       name: str

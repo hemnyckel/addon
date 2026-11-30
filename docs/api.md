@@ -645,6 +645,30 @@ down on its own, and ends when it closes — so a 02:00 window lights the Lock
 Screen without a sound. Both honour the per-device `prefs.energy` object
 (`{ "morning": true, "live": true }`); a guest gets neither.
 
+## Proximity unlock
+
+The door node hands the phone a signed, single-use offer over BLE. The phone
+signs a challenge built from it and posts both here; the relay verifies two
+signatures and a fresh counter before it touches the lock. The wire format is
+in `docs/proximity.md` (hemnyckel/integration).
+
+```
+PUT /device/key        { "pubkey": "04…" }   bind this phone's signing key
+PUT /nodes/{door}      { "name", "pubkey", "enabled" }   owner only
+GET /nodes                                   the registered nodes
+POST /proximity/unlock { door, counter, node_epoch, node_nonce,
+                         client_nonce, presence, node_sig, sig }
+  -> 200 { ok, dry_run, door, counter }       verified; nothing opened
+  -> 403 { detail: "replay" | "not_home" | "outside_window" | … }
+```
+
+- The **door id is derived from the lock entity**, never taken from the request.
+- Both signatures are ECDSA P-256 over the prehashed SHA-256 digest.
+- An offer is **single-use even when the answer is no** — the row is written
+  before policy runs, so a refused offer cannot be retried.
+- `proximity_enabled: false` (the default) verifies and answers `dry_run: true`
+  without touching the lock.
+
 ## Event object
 
 See `shared/events.schema.json`. In short:

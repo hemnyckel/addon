@@ -25,7 +25,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 
-from . import __version__, avatar, energy, live, waste
+from . import __version__, avatar, energy, live, proximity, waste
 from .apns import ApnsClient
 from .config import Config, Door, load_config, normalize_env
 from .events import from_ha
@@ -1541,6 +1541,112 @@ class State:
             self.store.drop_waste_activity(row["device"])
 
     # -- actions -------------------------------------------------------------
+    async def proximity_unlock(
+        self, payload: dict[str, Any], device: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Verify a phone's signed offer, and unlock only if policy allows.
+
+        Two signatures and one fresh counter: the node's, over the offer, and
+        the phone's, over a challenge built from it. With ``proximity_enabled``
+        off this verifies and reports without touching the lock — the PoC runs
+        that way until the family flips the switch.
+        """
+        door_arg = str(payload.get("door") or "")
+        door = self.cfg.door(door_arg) or self.cfg.door_by_lock_entity(door_arg)
+        if door is None:
+            raise HTTPException(400, proximity.UNKNOWN_DOOR)
+        if not door.lock_entity:
+            raise HTTPException(400, proximity.DOOR_HAS_NO_LOCK)
+
+        door_id = proximity.door_id_for(door.lock_entity)
+        try:
+            offer = proximity.Offer.from_payload(payload).with_door(door_id)
+        except proximity.ProximityError as err:
+            raise HTTPException(400, err.reason) from err
+
+        node = self.store.node(door_id.hex())
+        if node is None:
+            raise HTTPException(403, proximity.UNKNOWN_NODE)
+        if not node["enabled"]:
+            raise HTTPException(403, proximity.NODE_DISABLED)
+        if not offer.verify_node(str(node["pubkey"])):
+            raise HTTPException(403, proximity.BAD_NODE_SIGNATURE)
+
+        device_id = str(device["id"])
+        key = self.store.device_key(device_id)
+        if not key:
+            raise HTTPException(403, proximity.UNKNOWN_DEVICE_KEY)
+        if not offer.verify_device(key, device_id):
+            raise HTTPException(403, proximity.BAD_DEVICE_SIGNATURE)
+
+        allowed = device.get("doors")
+        if allowed:
+            try:
+                allowed_doors = (
+                    json.loads(allowed) if isinstance(allowed, str) else list(allowed)
+                )
+            except ValueError:
+                allowed_doors = []
+            if door.id not in allowed_doors:
+                raise HTTPException(403, proximity.DOOR_NOT_ALLOWED)
+
+        now = time.time()
+        epoch_hex = offer.epoch.hex()
+        if not self.store.remember_offer(
+            door_id.hex(), epoch_hex, offer.counter, device_id, accepted=False, ts=now
+        ):
+            raise HTTPException(403, proximity.REPLAY)
+
+        person = device.get("person")
+        home = bool(
+            person
+            and self.store.presence(now=now)
+            .get(str(person), {})
+            .get("state")
+            == "home"
+        )
+        reason = proximity.decide(
+            hour=datetime.now().astimezone().hour,
+            now=now,
+            last_accepted=self.store.last_proximity_unlock(device_id, door_id.hex()),
+            person_home=home,
+            presence=offer.presence,
+            policy=proximity.Policy(
+                window_from=self.cfg.proximity_window_from,
+                window_to=self.cfg.proximity_window_to,
+                rate_seconds=self.cfg.proximity_rate_seconds,
+                require_home=self.cfg.proximity_require_home,
+                require_presence=self.cfg.proximity_require_presence,
+            ),
+        )
+        self.store.prune_proximity(now - self.cfg.proximity_cache_seconds)
+        if reason is not None:
+            self.store.mark_offer(
+                door_id.hex(), epoch_hex, offer.counter, accepted=False, reason=reason
+            )
+            raise HTTPException(403, reason)
+
+        if not self.cfg.proximity_enabled:
+            self.store.mark_offer(
+                door_id.hex(), epoch_hex, offer.counter, accepted=False, reason="dry_run"
+            )
+            return {
+                "ok": True,
+                "dry_run": True,
+                "door": door.id,
+                "counter": offer.counter,
+            }
+
+        self.store.mark_offer(door_id.hex(), epoch_hex, offer.counter, accepted=True)
+        result = await self.do_action(door.id, "unlock", device)
+        return {
+            "ok": bool(result.get("ok")),
+            "dry_run": False,
+            "door": door.id,
+            "counter": offer.counter,
+            **result,
+        }
+
     async def do_action(self, door_id: str, action: str,
                         device: dict[str, Any] | None = None) -> dict[str, Any]:
         door = self.cfg.door(door_id)
@@ -2233,6 +2339,49 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         if person:
             state.mqtt.refresh(str(person))
         return {"ok": True}
+
+    @api.post("/proximity/unlock")
+    async def proximity_unlock(
+        payload: dict[str, Any], device: dict = Depends(require_device)
+    ) -> dict[str, Any]:
+        return await state.proximity_unlock(payload, device)
+
+    @api.put("/device/key")
+    async def put_device_key(
+        payload: dict[str, Any], device: dict = Depends(require_device)
+    ) -> dict[str, Any]:
+        """Bind this phone's signing key to the device its token belongs to."""
+        pubkey = str(payload.get("pubkey") or "").lower()
+        if len(pubkey) != 130 or not pubkey.startswith("04"):
+            raise HTTPException(400, "bad pubkey")
+        state.store.set_device_key(str(device["id"]), pubkey)
+        return {"ok": True}
+
+    @api.get("/nodes")
+    async def list_nodes(device: dict = Depends(require_device)) -> dict[str, Any]:
+        if device.get("role") == "guest":
+            return {"nodes": []}
+        return {"nodes": [dict(row) for row in state.store.nodes()]}
+
+    @api.put("/nodes/{door}")
+    async def put_node(
+        door: str, payload: dict[str, Any], device: dict = Depends(require_owner)
+    ) -> dict[str, Any]:
+        """Register a door node. The door id is derived, never sent by hand."""
+        target = cfg.door(door)
+        if target is None or not target.lock_entity:
+            raise HTTPException(400, proximity.UNKNOWN_DOOR)
+        pubkey = str(payload.get("pubkey") or "").lower()
+        if len(pubkey) != 130 or not pubkey.startswith("04"):
+            raise HTTPException(400, "bad pubkey")
+        door_id = proximity.door_id_for(target.lock_entity).hex()
+        state.store.upsert_node(
+            door_id,
+            str(payload.get("name") or target.id),
+            pubkey,
+            enabled=bool(payload.get("enabled", True)),
+        )
+        return {"ok": True, "door_id": door_id, "door": target.id}
 
     @api.get("/events")
     async def events(device: dict = Depends(require_device), since: float | None = None,

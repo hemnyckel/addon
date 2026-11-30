@@ -91,6 +91,15 @@ class Config:
     doors: list[Door] = field(default_factory=list)
     # Efter så här många minuter med öppen garageport påminns familjen. 0 = av.
     open_alert_minutes: int = 10
+    # Proximity unlock: a phone that signs the offer from the door node.
+    # Off until a node is registered and the family has decided to trust it.
+    proximity_enabled: bool = False
+    proximity_window_from: int = 6
+    proximity_window_to: int = 23
+    proximity_rate_seconds: float = 30.0
+    proximity_require_home: bool = True
+    proximity_require_presence: bool = False
+    proximity_cache_seconds: float = 12 * 3600
 
     @property
     def apns_configured(self) -> bool:
@@ -254,6 +263,26 @@ def load_config() -> Config:
         wifi_people=_people_map(pick("HEMNYCKEL_WIFI_PEOPLE", "wifi_people", "{}")),
         open_alert_minutes=_int(
             pick("HEMNYCKEL_OPEN_ALERT_MINUTES", "open_alert_minutes", "10"), 10
+        ),
+        proximity_enabled=_bool(
+            pick("HEMNYCKEL_PROXIMITY_ENABLED", "proximity_enabled", "false")
+        ),
+        proximity_window_from=_int(
+            pick("HEMNYCKEL_PROXIMITY_WINDOW_FROM", "proximity_window_from", "6"), 6
+        ),
+        proximity_window_to=_int(
+            pick("HEMNYCKEL_PROXIMITY_WINDOW_TO", "proximity_window_to", "23"), 23
+        ),
+        proximity_rate_seconds=_float(
+            pick("HEMNYCKEL_PROXIMITY_RATE_SECONDS", "proximity_rate_seconds", "30"), 30.0
+        ),
+        proximity_require_home=_bool(
+            pick("HEMNYCKEL_PROXIMITY_REQUIRE_HOME", "proximity_require_home", "true")
+        ),
+        proximity_require_presence=_bool(
+            pick(
+                "HEMNYCKEL_PROXIMITY_REQUIRE_PRESENCE", "proximity_require_presence", "false"
+            )
         ),
         data_dir=pick("HEMNYCKEL_DATA_DIR", "data_dir", "/data"),
         port=int(pick("HEMNYCKEL_PORT", "port", "8099")),

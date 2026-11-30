@@ -206,6 +206,38 @@ class Store:
                 door_open INTEGER
             );
             CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+            -- Door nodes: one row per physical node, keyed by the door id
+            -- derived from the lock entity. The public key is what the phone
+            -- pins and what every offer is verified against.
+            CREATE TABLE IF NOT EXISTS door_nodes (
+                door_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                pubkey TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created REAL NOT NULL
+            );
+            -- A phone's signing key, bound to the device it paired with. The
+            -- bearer token says which device is asking; this key says it was
+            -- that device that signed.
+            CREATE TABLE IF NOT EXISTS device_keys (
+                device_id TEXT PRIMARY KEY,
+                pubkey TEXT NOT NULL,
+                created REAL NOT NULL
+            );
+            -- The replay cache: one row per offer the relay has seen. The
+            -- primary key is the counter, so a repeated (door, epoch, counter)
+            -- is refused by the database, not by a timer.
+            CREATE TABLE IF NOT EXISTS proximity_offers (
+                door_id TEXT NOT NULL,
+                node_epoch TEXT NOT NULL,
+                counter INTEGER NOT NULL,
+                device_id TEXT NOT NULL,
+                ts REAL NOT NULL,
+                accepted INTEGER NOT NULL DEFAULT 0,
+                reason TEXT,
+                PRIMARY KEY (door_id, node_epoch, counter)
+            );
+            CREATE INDEX IF NOT EXISTS idx_proximity_ts ON proximity_offers(ts);
             -- A person's stable identity, separate from the display name. The
             -- name is authoritative for display; the opaque id is what the
             -- avatar and its photo file hang off, so a rename never detaches
@@ -938,6 +970,109 @@ class Store:
 
     def devices(self) -> list[sqlite3.Row]:
         return list(self._db.execute("SELECT * FROM devices"))
+
+    # -- door nodes (proximity) --------------------------------------------
+    def upsert_node(
+        self, door_id: str, name: str, pubkey: str, *, enabled: bool = True
+    ) -> None:
+        """Register (or re-key) a door node. The door is never re-minted."""
+        self._db.execute(
+            "INSERT INTO door_nodes (door_id, name, pubkey, enabled, created) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(door_id) DO UPDATE SET name = excluded.name, "
+            "pubkey = excluded.pubkey, enabled = excluded.enabled",
+            (door_id, name, pubkey, 1 if enabled else 0, time.time()),
+        )
+        self._db.commit()
+
+    def node(self, door_id: str) -> sqlite3.Row | None:
+        return self._db.execute(
+            "SELECT * FROM door_nodes WHERE door_id = ?", (door_id,)
+        ).fetchone()
+
+    def nodes(self) -> list[sqlite3.Row]:
+        return list(self._db.execute("SELECT * FROM door_nodes ORDER BY name"))
+
+    def set_node_enabled(self, door_id: str, enabled: bool) -> bool:
+        cur = self._db.execute(
+            "UPDATE door_nodes SET enabled = ? WHERE door_id = ?",
+            (1 if enabled else 0, door_id),
+        )
+        self._db.commit()
+        return cur.rowcount > 0
+
+    def set_device_key(self, device_id: str, pubkey: str) -> None:
+        self._db.execute(
+            "INSERT INTO device_keys (device_id, pubkey, created) VALUES (?, ?, ?) "
+            "ON CONFLICT(device_id) DO UPDATE SET pubkey = excluded.pubkey",
+            (device_id, pubkey, time.time()),
+        )
+        self._db.commit()
+
+    def device_key(self, device_id: str) -> str | None:
+        row = self._db.execute(
+            "SELECT pubkey FROM device_keys WHERE device_id = ?", (device_id,)
+        ).fetchone()
+        return str(row["pubkey"]) if row else None
+
+    def remember_offer(
+        self,
+        door_id: str,
+        epoch: str,
+        counter: int,
+        device_id: str,
+        *,
+        accepted: bool,
+        reason: str | None = None,
+        ts: float | None = None,
+    ) -> bool:
+        """Record an offer. True when it is new — a repeated counter is a replay.
+
+        The primary key does the work: an offer can be recorded once, however
+        many times it is posted. ``reason`` is kept so a refusal is auditable.
+        """
+        moment = time.time() if ts is None else ts
+        cur = self._db.execute(
+            "INSERT OR IGNORE INTO proximity_offers "
+            "(door_id, node_epoch, counter, device_id, ts, accepted, reason) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (door_id, epoch, counter, device_id, moment, 1 if accepted else 0, reason),
+        )
+        self._db.commit()
+        return cur.rowcount == 1
+
+    def mark_offer(
+        self,
+        door_id: str,
+        epoch: str,
+        counter: int,
+        *,
+        accepted: bool,
+        reason: str | None = None,
+    ) -> None:
+        """Settle an already-recorded offer: allowed, or refused with a reason.
+
+        The row exists before policy runs, so a refusal still burns the offer —
+        an offer is single-use even when the answer is no.
+        """
+        self._db.execute(
+            "UPDATE proximity_offers SET accepted = ?, reason = ? "
+            "WHERE door_id = ? AND node_epoch = ? AND counter = ?",
+            (1 if accepted else 0, reason, door_id, epoch, counter),
+        )
+        self._db.commit()
+
+    def last_proximity_unlock(self, device_id: str, door_id: str) -> float | None:
+        row = self._db.execute(
+            "SELECT MAX(ts) AS ts FROM proximity_offers "
+            "WHERE accepted = 1 AND device_id = ? AND door_id = ?",
+            (device_id, door_id),
+        ).fetchone()
+        return float(row["ts"]) if row and row["ts"] is not None else None
+
+    def prune_proximity(self, before: float) -> None:
+        self._db.execute("DELETE FROM proximity_offers WHERE ts < ?", (before,))
+        self._db.commit()
 
     def remove_device(self, device_id: str) -> None:
         row = self.device(device_id)
