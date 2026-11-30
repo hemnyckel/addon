@@ -259,7 +259,7 @@ class TestUnlock:
         stored = state.store.add_rssi("dev", "node", [(-60, 1.0), (-55, 2.0), (0, 3.0)])
         assert stored == 2  # the zero is not a measurement
         state.store.prune_rssi(1.5)
-        rows = state.store._db.execute("SELECT rssi FROM rssi_samples").fetchall()  # noqa: SLF001
+        rows = state.store._db.execute("SELECT rssi FROM rssi_samples").fetchall()
         assert [r[0] for r in rows] == [-55]
 
     def test_enabled_unlocks_and_then_rate_limits(self, setup, cfg) -> None:
