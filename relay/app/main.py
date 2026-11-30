@@ -1668,15 +1668,23 @@ class State:
 
         self.store.mark_offer(door_id.hex(), epoch_hex, offer.counter, accepted=True)
         _LOGGER.info(
-            "proximity: unlock door=%s device=%s person=%s counter=%s presence=%s/%s",
+            "proximity: unlock door=%s device=%s person=%s counter=%s presence=%s/%s rssi=%s",
             door.id,
             device_id,
             person,
             offer.counter,
             presence.get("state"),
             presence.get("source"),
+            payload.get("rssi"),
         )
+        started = time.monotonic()
         result = await self.do_action(door.id, "unlock", device)
+        _LOGGER.info(
+            "proximity: door=%s confirmed=%s in %.2fs",
+            door.id,
+            result.get("confirmed"),
+            time.monotonic() - started,
+        )
         return {
             "ok": bool(result.get("ok")),
             "dry_run": False,
