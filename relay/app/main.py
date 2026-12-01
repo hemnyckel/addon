@@ -3525,7 +3525,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
         # Frigate keeps the camera running all day, so go2rtc can answer at
         # once. Home Assistant spends seconds starting a stream of its own.
-        origin = await state.frigate.resolve(door) if source != "homeassistant" else None
+        # Home Assistant är standard: den vägen är bevisat spelbar i appen.
+        # Frigate är opt-in (?source=frigate) tills dess ström bevisat sig där.
+        origin = await state.frigate.resolve(door) if source == "frigate" else None
         if origin is not None:
             _, name = origin
             return {"path": f"/api/camera/{door.id}/f/{name}/stream.m3u8",

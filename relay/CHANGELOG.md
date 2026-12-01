@@ -1,5 +1,14 @@
 # Ändringar
 
+## 0.10.36
+
+- **Home Assistant är standardvägen igen.** Frigates ström visade sig inte
+  gå att spela i appen (go2rtc håller bara två segment, och AVPlayer vägrar
+  starta en så tunn live-ström — fönstret i 0.10.35 räcker inte hela vägen).
+  Appen ska visa det som går att lita på, så standard är nu Home Assistants
+  HLS, precis som när livebilden bevisades fungera. Frigates väg finns kvar
+  bakom `?source=frigate` för den som vill fortsätta prova.
+
 ## 0.10.35
 
 - **Reläet håller ett riktigt HLS-fönster framför go2rtc.** go2rtc har

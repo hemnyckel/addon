@@ -225,11 +225,23 @@ def test_the_probe_says_what_it_tried(cfg):
 
 # -- the Frigate/go2rtc path ------------------------------------------------
 
-def test_frigate_is_preferred_over_starting_a_home_assistant_stream(cfg):
-    app = make(cfg, FakeHa(stream=False))   # HA has no stream at all
-    app.state.hmk.frigate = FakeFrigate()
+def test_home_assistant_is_the_default(cfg):
+    frigate = FakeFrigate()
+    app = make(cfg, FakeHa())
+    app.state.hmk.frigate = frigate
     with TestClient(app) as client:
         body = client.get("/api/camera/garage/stream?token=d1").json()
+
+    assert body["source"] == "homeassistant"
+    assert body["path"] == "/api/camera/garage/hls/abc123/master_playlist.m3u8"
+
+
+def test_frigate_can_be_asked_for(cfg):
+    app = make(cfg, FakeHa())
+    app.state.hmk.frigate = FakeFrigate()
+    app.state.hmk.hls = FakeWindow()
+    with TestClient(app) as client:
+        body = client.get("/api/camera/garage/stream?token=d1&source=frigate").json()
 
     assert body["source"] == "frigate"
     assert body["path"] == "/api/camera/garage/f/garageport/stream.m3u8"
