@@ -138,6 +138,12 @@ asked.
 `open` is `true` only when the open sensor says so and `false` only when the
 closed one does; anything else is **unknown**, never "closed" by default.
 
+`tracking` says whether the relay can tell where the door is at all — true only
+when **both** end sensors are configured. A door can be wired without them while
+they are still being mounted: give it `moving_sensor` and `pulse_button` only,
+and the app offers a single *Activate* action instead of guessing a position.
+The open-too-long reminder needs the sensors and stays quiet until they exist.
+
 Four actions, each one button press:
 
 ```

@@ -86,6 +86,7 @@ def test_a_garage_reports_its_kind_and_position(garage_cfg):
     door = asyncio.run(state.door_state(garage_cfg.doors[0]))
 
     assert door["kind"] == "garage"
+    assert door["tracking"] is True
     assert door["open"] is False
     assert door["moving"] is False
     assert door["locked"] is None
@@ -99,6 +100,48 @@ def test_a_door_between_the_sensors_is_unknown_not_closed(garage_cfg):
 
     assert door["open"] is None      # aldrig "stängd" på en gissning
     assert door["moving"] is True
+
+
+def test_a_garage_without_end_sensors_is_not_tracked(garage_cfg):
+    """Utan givare vet reläet inte var porten är — och säger det."""
+    cfg = Config(
+        apns_key_path=garage_cfg.apns_key_path,
+        apns_key_id=garage_cfg.apns_key_id,
+        apns_team_id=garage_cfg.apns_team_id,
+        data_dir=garage_cfg.data_dir,
+        doors=[Door(id="garage", name="Garageport", kind="garage",
+                    moving_sensor=MOVING_SENSOR, pulse_button=PULSE_BUTTON)],
+    )
+    state = make_state(cfg, FakeHa({MOVING_SENSOR: "off"}))
+
+    door = asyncio.run(state.door_state(cfg.doors[0]))
+
+    assert door["tracking"] is False
+    assert door["open"] is None
+    assert door["moving"] is False
+
+
+def test_an_untracked_garage_can_be_activated(garage_cfg, monkeypatch):
+    """Utan givare är "pulse" den enda åtgärden — och den ska gå igenom."""
+    import app.main as main
+
+    monkeypatch.setattr(main, "_GARAGE_CONFIRM_DELAY", 0)
+    cfg = Config(
+        apns_key_path=garage_cfg.apns_key_path,
+        apns_key_id=garage_cfg.apns_key_id,
+        apns_team_id=garage_cfg.apns_team_id,
+        data_dir=garage_cfg.data_dir,
+        doors=[Door(id="garage", name="Garageport", kind="garage",
+                    moving_sensor=MOVING_SENSOR, pulse_button=PULSE_BUTTON)],
+    )
+    ha = FakeHa({MOVING_SENSOR: "off"},
+                on_press=lambda h, _e: h.states.update({MOVING_SENSOR: "on"}))
+    state = make_state(cfg, ha)
+
+    result = asyncio.run(state.do_action("garage", "pulse"))
+
+    assert ha.calls == [("button", "press", {"entity_id": PULSE_BUTTON})]
+    assert result == {"ok": True, "confirmed": True}
 
 
 def test_a_lock_door_still_reports_kind_lock(cfg):

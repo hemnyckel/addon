@@ -1808,6 +1808,10 @@ class State:
                 "id": door.id, "name": door.name, "kind": "garage",
                 "locked": None,
                 "open": garage["open"], "moving": garage["moving"],
+                # Kan reläet veta var porten är? Bara med båda ändlägesgivarna.
+                # Utan dem är appen blind med flit — och erbjuder "aktivera"
+                # i stället för att gissa ett läge.
+                "tracking": bool(door.closed_sensor and door.open_sensor),
                 "last_event": self.store.last_event(door.id),
             }
         locked = None

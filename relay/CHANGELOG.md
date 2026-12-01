@@ -1,5 +1,15 @@
 # Ändringar
 
+## 0.10.28
+
+- **Port utan givare.** En garageport kan köras innan ändlägesgivarna är
+  monterade: ge den bara `moving_sensor` och `pulse_button`. Reläet rapporterar
+  då `tracking: false` i `/state`, läget förblir okänt (aldrig "stängd" på en
+  gissning) och `pulse` är den åtgärd som går igenom. Då vet appen att den ska
+  erbjuda **Aktivera porten** i stället för att låtsas känna portens läge.
+- Påminnelsen om öppen port kräver givare och uteblir därför automatiskt tills
+  de är på plats.
+
 ## 0.10.21
 
 - **Påminnelse när garageporten stått öppen för länge.** Reläet håller reda på
