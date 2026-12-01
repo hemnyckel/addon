@@ -1,5 +1,16 @@
 # Ändringar
 
+## 0.10.32
+
+- **En tittad kameraström hålls varm i 30 sekunder.** Att starta strömmen i
+  Home Assistant tar flera sekunder, och garagebladet öppnas två gånger i rad
+  — titta, tryck, titta igen. Efter sista förfrågan pollar reläet därför
+  variantplaylisten och den nyaste bildrutan varannan sekund, så nästa blick
+  är omedelbar. Playlisten ensam räcker inte: Home Assistant slutar producera
+  när ingen ber om bilderna och släpper sessionen inom ett par tio sekunder.
+  Mätt mot en skarp kamera: kall öppning 8,7 s, återöppning efter 45–75 s
+  0,3–0,9 s med samma session.
+
 ## 0.10.31
 
 - **Spelarens LL-HLS-fråga går vidare till Home Assistant.** En lågLatens-

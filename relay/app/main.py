@@ -33,6 +33,7 @@ from .events import from_ha
 from .ha import HaClient
 from .mqtt import MqttBridge
 from .store import EVENTS_MAX, Store
+from .warm import StreamWarmer
 from .wifi import HomeWifi
 
 _LOGGER = logging.getLogger("hemnyckel")
@@ -571,6 +572,8 @@ class State:
         # first retained document says "ha": false. The HA connection coming up
         # is the moment that becomes untrue, and this republishes the facts.
         self.ha = HaClient(cfg, self.on_ha_event, on_connected=self.on_ha_connected)
+        # Håller en tittad kameraström varm en stund efter sista blicken.
+        self.warmer = StreamWarmer(self)
         # Who owns which Wi-Fi entity in Home Assistant, rebuilt when the
         # household changes (a new phone, a rename).
         self._wifi: HomeWifi | None = None
@@ -2336,6 +2339,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         waste_task.cancel()
         alert_task.cancel()
         state.cancel_live_ends()
+        await state.warmer.stop()
         await state.mqtt.stop()
         await state.apns.stop()
 
@@ -3533,6 +3537,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         result = await state.ha.hls(path, hls_params or None)
         if result is None:
             raise HTTPException(502, "the stream did not answer")
+        state.warmer.touch(door_id, path)
         body, media_type = result
         if path.endswith(".m3u8") or "mpegurl" in media_type:
             body = _rewrite_playlist(body.decode("utf-8", "replace"), token).encode()

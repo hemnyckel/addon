@@ -221,9 +221,20 @@ GET /camera/<door>/hls/<path>?token=<device_token>
 
 The proxy mirrors Home Assistant's own HLS paths, so the relative URIs inside a
 playlist keep working; every URI is given `?token=` on the way through, because
-AVPlayer fetches playlists and segments itself and sends no headers. Guests may
-only stream their own doors. The still (`/snapshot/<door>`) remains the fallback
-when a camera cannot stream.
+AVPlayer fetches playlists and segments itself and sends no headers. The player's
+own `_HLS_*` query (`_HLS_msn`, `_HLS_part`) is handed on unchanged — low-latency
+HLS asks for a blocking playlist reload, and a proxy that swallows it leaves the
+player on its last frame. Guests may only stream their own doors. The still
+(`/snapshot/<door>`) remains the fallback when a camera cannot stream.
+
+Starting a stream in Home Assistant takes several seconds, and the sheet is
+opened twice in a row — look, press, look again. So after the last request the
+relay keeps the session alive for 30 s (`WARM_SECONDS` in `app/warm.py`) by
+polling the variant playlist and the newest part every 2 s. The playlist alone
+is not enough: Home Assistant stops producing when nobody asks for the pictures
+and drops the session within about twenty seconds. Measured against a live
+camera: a cold open took 8.7 s, a re-open after 45 s or 75 s took 0.3–0.9 s and
+returned the same session.
 
 ## Live Activities
 

@@ -161,3 +161,22 @@ def test_a_plain_segment_request_carries_no_hls_query(cfg):
         client.get("/api/camera/garage/hls/abc123/segment/0.m4s?token=d1")
 
     assert ha.params is None
+
+def test_a_playlist_request_warms_the_stream(cfg):
+    ha = FakeHa()
+    app = make(cfg, ha)
+    with TestClient(app) as client:
+        client.get("/api/camera/garage/hls/abc123/playlist.m3u8?token=d1")
+        warmer = app.state.hmk.warmer
+
+        assert warmer._paths.get("garage") == "abc123/playlist.m3u8"
+
+
+def test_a_segment_alone_does_not_start_warming(cfg):
+    ha = FakeHa()
+    app = make(cfg, ha)
+    with TestClient(app) as client:
+        client.get("/api/camera/garage/hls/abc123/segment/0.m4s?token=d1")
+        warmer = app.state.hmk.warmer
+
+        assert "garage" not in warmer._paths
