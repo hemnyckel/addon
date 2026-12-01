@@ -574,6 +574,8 @@ class State:
         self.ha = HaClient(cfg, self.on_ha_event, on_connected=self.on_ha_connected)
         # Håller en tittad kameraström varm en stund efter sista blicken.
         self.warmer = StreamWarmer(self)
+        # Frigate har kameran igång redan; därifrån kommer bilden snabbare.
+        self.frigate = frigate.Source(cfg)
         # Who owns which Wi-Fi entity in Home Assistant, rebuilt when the
         # household changes (a new phone, a rename).
         self._wifi: HomeWifi | None = None
@@ -2283,14 +2285,18 @@ class State:
 _HLS_URI_ATTR = re.compile(r'URI="([^"]+)"')
 
 
-def _rewrite_playlist(text: str, token: str) -> str:
+def _rewrite_playlist(text: str, token: str, absolute_prefix: str = "") -> str:
     """Give every URI in an HLS playlist the device token.
 
     AVPlayer fetches the playlist without our bearer header, so the token has to
     ride in the URLs. Home Assistant writes them relative to the playlist — which
     is exactly the path our proxy mirrors — so a suffix is all it takes.
+    ``absolute_prefix`` sends an absolute ``/api/...`` URI back through that same
+    mirror, for servers (go2rtc) that write their paths from the root.
     """
     def with_token(uri: str) -> str:
+        if absolute_prefix and uri.startswith("/api/"):
+            uri = absolute_prefix + uri.removeprefix("/api/")
         separator = "&" if "?" in uri else "?"
         return f"{uri}{separator}token={token}"
 
@@ -3512,10 +3518,20 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         """Where the live view starts: an HLS path the app can hand to AVPlayer."""
         device = _device_for_camera(token or authorization)
         door = _camera_door(door_id, device)
+
+        # Frigate keeps the camera running all day, so go2rtc can answer at
+        # once. Home Assistant spends seconds starting a stream of its own.
+        source = await state.frigate.resolve(door)
+        if source is not None:
+            _, name = source
+            return {"path": f"/api/camera/{door.id}/f/{name}/stream.m3u8",
+                    "source": "frigate"}
+
         url = await state.ha.camera_stream_url(door.snapshot_entity)
         if not url:
             raise HTTPException(502, "the camera has no stream")
-        return {"path": f"/api/camera/{door.id}/hls/{url.removeprefix('/api/hls/')}"}
+        return {"path": f"/api/camera/{door.id}/hls/{url.removeprefix('/api/hls/')}",
+                "source": "homeassistant"}
 
     @api.get("/camera/{door_id}/probe")
     async def camera_probe(door_id: str, token: str = "",
@@ -3528,6 +3544,42 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         device = _device_for_camera(token or authorization)
         door = _camera_door(door_id, device)
         return await frigate.probe(cfg, door)
+
+    @api.get("/camera/{door_id}/f/{name}/{rest:path}")
+    async def camera_frigate(door_id: str, name: str, rest: str, request: Request,
+                             token: str = "") -> Response:
+        """Proxy go2rtc's HLS, mirroring its own paths under this door.
+
+        The stream's name only appears in the master request; everything after
+        it is relative to go2rtc's ``/api/`` — so mirroring the path keeps the
+        relative URIs inside the playlists working, exactly as with Home
+        Assistant. The ``id`` that go2rtc puts on its variant playlist is a
+        query parameter, and the player's query rides along untouched.
+        """
+        device = _device_for_camera(token)
+        _camera_door(door_id, device)
+        if ".." in rest or not re.fullmatch(r"[A-Za-z0-9._/-]+", rest):
+            raise HTTPException(400, "bad path")
+        base = state.frigate.base_for(door_id)
+        if base is None:
+            raise HTTPException(404, "no frigate stream for this door")
+
+        passed = {k: v for k, v in request.query_params.items() if k != "token"}
+        if rest == "stream.m3u8":
+            url = f"{base}/api/stream.m3u8?src={name}&mp4"
+            result = await state.frigate.fetch(url)
+        else:
+            result = await state.frigate.fetch(f"{base}/api/{rest}", passed or None)
+        if result is None:
+            raise HTTPException(502, "the stream did not answer")
+        body, media_type = result
+        if rest.endswith(".m3u8") or "mpegurl" in media_type:
+            body = _rewrite_playlist(
+                body.decode("utf-8", "replace"), token,
+                absolute_prefix=f"/api/camera/{door_id}/f/{name}/").encode()
+            media_type = "application/vnd.apple.mpegurl"
+        return Response(content=body, media_type=media_type,
+                        headers={"Cache-Control": "no-store"})
 
     @api.get("/camera/{door_id}/hls/{path:path}")
     async def camera_hls(door_id: str, path: str, request: Request,

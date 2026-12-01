@@ -221,6 +221,26 @@ first lines of a playlist when one answered. Set `frigate_url` (or
 `HEMNYCKEL_FRIGATE_URL`) to point at a specific address; otherwise the usual
 add-on names are tried on go2rtc's port 1984 and Frigate's 5000.
 
+### The camera starts streaming
+
+Frigate keeps its cameras running all day, so when a go2rtc answers in the
+add-on network the relay takes the picture from there — the stream is already
+live, and the app sees it at once instead of waiting for Home Assistant to
+start one of its own:
+
+```
+GET /camera/<door>/stream?token=<device_token>
+  -> 200 { "path": "/api/camera/garage/f/garageport/stream.m3u8",
+           "source": "frigate" }
+  -> 200 { "path": "/api/camera/garage/hls/<ha-token>/master_playlist.m3u8",
+           "source": "homeassistant" }
+```
+
+go2rtc's paths are mirrored under the door (`/f/<stream>/…`), so the relative
+URIs and the `id` query inside its playlists keep working; each URI gets the
+device token on the way through, as with the Home Assistant proxy below. A
+house without Frigate costs one short search, remembered for five minutes.
+
 ### The camera, live
 
 The garage sheet can show the camera as a stream instead of a still. Home

@@ -14,11 +14,15 @@ human with curl) can see before anything changes.
 
 from __future__ import annotations
 
+import logging
+import time
 from typing import Any
 
 import httpx
 
 from .config import Config, Door
+
+_LOGGER = logging.getLogger(__name__)
 
 # The go2rtc of the Frigate add-on listens on 1984; Frigate itself on 5000.
 GO2RTC_PORT = 1984
@@ -66,6 +70,72 @@ def base_urls(cfg: Config) -> list[str]:
         urls.append(f"http://{host}:{GO2RTC_PORT}")
         urls.append(f"http://{host}:{FRIGATE_PORT}")
     return urls
+
+
+class Source:
+    """Which go2rtc answered for which door, remembered for a minute.
+
+    Probing costs a request per candidate, and the answer does not change
+    between two looks at the same door.
+    """
+
+    CACHE_SECONDS = 60.0
+    # A house without Frigate should not pay for the search on every look.
+    MISS_SECONDS = 300.0
+
+    def __init__(self, cfg: Config) -> None:
+        self._cfg = cfg
+        self._known: dict[str, tuple[str, str, float]] = {}
+        self._missing: dict[str, float] = {}
+        self._http: httpx.AsyncClient | None = None
+
+    async def resolve(self, door: Door) -> tuple[str, str] | None:
+        """(base, stream name) if Frigate can play this door right now."""
+        cached = self._known.get(door.id)
+        if cached and cached[2] > time.monotonic():
+            return cached[0], cached[1]
+        if self._missing.get(door.id, 0.0) > time.monotonic():
+            return None
+        async with httpx.AsyncClient(timeout=1.0) as http:
+            for base in base_urls(self._cfg):
+                for name in stream_names(door):
+                    url = f"{base}/api/stream.m3u8?src={name}&mp4"
+                    try:
+                        response = await http.get(url)
+                    except Exception:  # noqa: BLE001 - a candidate that is not there
+                        continue
+                    if response.status_code == 200 and \
+                            response.text.lstrip().startswith("#EXTM3U"):
+                        self._known[door.id] = (base, name,
+                                                time.monotonic() + self.CACHE_SECONDS)
+                        self._missing.pop(door.id, None)
+                        return base, name
+        self._missing[door.id] = time.monotonic() + self.MISS_SECONDS
+        return None
+
+    def base_for(self, door_id: str) -> str | None:
+        cached = self._known.get(door_id)
+        if cached and cached[2] > time.monotonic():
+            return cached[0]
+        return None
+
+    def forget(self, door_id: str) -> None:
+        self._known.pop(door_id, None)
+
+    async def fetch(self, url: str, params: dict[str, str] | None = None
+                    ) -> tuple[bytes, str] | None:
+        """One resource from go2rtc, kept on one connection."""
+        if self._http is None:
+            self._http = httpx.AsyncClient(timeout=20.0, follow_redirects=True)
+        try:
+            response = await self._http.get(url, params=params or None)
+        except httpx.HTTPError as err:
+            _LOGGER.warning("go2rtc %s failed: %s", url, err)
+            return None
+        if response.status_code != 200:
+            _LOGGER.warning("go2rtc %s -> %s", url, response.status_code)
+            return None
+        return response.content, response.headers.get("content-type", "application/octet-stream")
 
 
 async def probe(cfg: Config, door: Door, *, timeout: float = 3.0) -> dict[str, Any]:

@@ -61,6 +61,27 @@ class FakeHa:
         return None
 
 
+class FakeFrigate:
+    """A go2rtc that answers with a master, a variant and a segment."""
+
+    def __init__(self) -> None:
+        self.fetched: list[tuple[str, dict | None]] = []
+
+    async def resolve(self, door):
+        return "http://frigate:1984", "garageport"
+
+    def base_for(self, door_id: str):
+        return "http://frigate:1984"
+
+    async def fetch(self, url: str, params: dict | None = None):
+        self.fetched.append((url, params))
+        if url.endswith("/api/stream.m3u8?src=garageport&mp4"):
+            return MASTER.encode(), "application/vnd.apple.mpegurl"
+        if "/api/hls/" in url and url.endswith(".m3u8"):
+            return VARIANT.encode(), "application/vnd.apple.mpegurl"
+        return SEGMENT, "video/iso.segment"
+
+
 def make(cfg, ha: FakeHa):
     app = create_app(cfg)
     app.state.hmk.ha = ha  # type: ignore[assignment]
@@ -201,3 +222,49 @@ def test_the_probe_says_what_it_tried(cfg):
     assert body["door"] == "garage"
     assert body["names"][0] == "garageport"
     assert body["tried"], "den ska ha försökt något"
+
+# -- the Frigate/go2rtc path ------------------------------------------------
+
+def test_frigate_is_preferred_over_starting_a_home_assistant_stream(cfg):
+    app = make(cfg, FakeHa(stream=False))   # HA has no stream at all
+    app.state.hmk.frigate = FakeFrigate()
+    with TestClient(app) as client:
+        body = client.get("/api/camera/garage/stream?token=d1").json()
+
+    assert body["source"] == "frigate"
+    assert body["path"] == "/api/camera/garage/f/garageport/stream.m3u8"
+
+
+def test_the_frigate_master_is_proxied_with_the_token(cfg):
+    frigate = FakeFrigate()
+    app = make(cfg, FakeHa())
+    app.state.hmk.frigate = frigate
+    with TestClient(app) as client:
+        response = client.get(
+            "/api/camera/garage/f/garageport/stream.m3u8?token=d1")
+
+    assert response.status_code == 200
+    assert "playlist.m3u8?token=d1" in response.text
+    assert frigate.fetched[0][0].endswith("/api/stream.m3u8?src=garageport&mp4")
+
+
+def test_a_part_of_the_stream_keeps_its_own_query(cfg):
+    frigate = FakeFrigate()
+    app = make(cfg, FakeHa())
+    app.state.hmk.frigate = frigate
+    with TestClient(app) as client:
+        response = client.get(
+            "/api/camera/garage/f/garageport/hls/playlist.m3u8?id=ABC&token=d1")
+
+    assert response.status_code == 200
+    assert frigate.fetched[0] == ("http://frigate:1984/api/hls/playlist.m3u8",
+                                 {"id": "ABC"})
+
+
+def test_the_frigate_proxy_needs_the_device_token(cfg):
+    app = make(cfg, FakeHa())
+    app.state.hmk.frigate = FakeFrigate()
+    with TestClient(app) as client:
+        response = client.get("/api/camera/garage/f/garageport/stream.m3u8")
+
+    assert response.status_code == 401

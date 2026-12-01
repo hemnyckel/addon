@@ -1,5 +1,17 @@
 # Ändringar
 
+## 0.10.34
+
+- **Livebilden kan komma från Frigate.** Finns Frigate med go2rtc i
+  add-onnätet används dess ström först: kameran går redan där, så bilden är
+  framme på en gång i stället för att Home Assistant ska starta en egen ström
+  på flera sekunder. Svarar den inte faller reläet tillbaka på Home
+  Assistant precis som förut, och ett hem utan Frigate betalar bara en kort
+  sökning som sedan minns svaret i fem minuter.
+- Sökvägarna speglas rakt av (`/api/camera/<dörr>/f/<ström>/…`), så go2rtc:s
+  relativa URI:er och dess `id`-parameter fortsätter fungera, med
+  enhetstoken på varje URI precis som för Home Assistants HLS.
+
 ## 0.10.33
 
 - **Sond för Frigate/go2rtc.** Frigate håller kamerorna igång dygnet runt och
