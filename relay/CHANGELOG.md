@@ -1,5 +1,18 @@
 # Ändringar
 
+## 0.10.29
+
+- **Levande kamera i garagebladet.** `GET /api/camera/<dörr>/stream` frågar
+  Home Assistant efter en HLS-ström (`camera/stream`, som bara finns över
+  websocket) och svarar med den sökväg appen ska spela. `GET
+  /api/camera/<dörr>/hls/...` proxar sedan Home Assistants HLS oförändrad i
+  form — playlist och segment — så att relativa URI:er fortsätter att fungera.
+- **Token i URL:en, för spelarens skull.** AVPlayer hämtar både playlist och
+  segment själv och skickar inga egna huvuden, så varje URI i playlisten får
+  `?token=<enhetstoken>` på vägen genom proxyn. Gäster ser fortfarande bara
+  sina egna dörrar.
+- Bilden finns kvar som fallback: kan kameran inte strömma får appen en still.
+
 ## 0.10.28
 
 - **Port utan givare.** En garageport kan köras innan ändlägesgivarna är

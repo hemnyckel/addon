@@ -193,6 +193,43 @@ class HaClient:
             return []
         return body if isinstance(body, list) else []
 
+    async def camera_stream_url(self, entity_id: str) -> str | None:
+        """Ask Home Assistant to start the camera's stream; return its HLS URL.
+
+        ``camera/stream`` exists only over the websocket, so this opens a short
+        session of its own instead of disturbing the event subscription.
+        """
+        ws_url = self._cfg.ha_url.replace("https://", "wss://").replace("http://", "ws://")
+        try:
+            async with websockets.connect(f"{ws_url}/api/websocket", max_size=None) as ws:
+                await ws.recv()
+                await ws.send(json.dumps({"type": "auth",
+                                          "access_token": self._cfg.ha_token}))
+                if json.loads(await ws.recv()).get("type") != "auth_ok":
+                    return None
+                await ws.send(json.dumps({"id": 1, "type": "camera/stream",
+                                          "entity_id": entity_id}))
+                while True:
+                    message = json.loads(await ws.recv())
+                    if message.get("id") == 1:
+                        return (message.get("result") or {}).get("url")
+        except Exception as err:  # noqa: BLE001 - a camera that will not stream
+            _LOGGER.warning("HA camera stream %s failed: %s", entity_id, err)
+            return None
+
+    async def hls(self, path: str) -> tuple[bytes, str] | None:
+        """One HLS resource (playlist or segment), straight from Home Assistant."""
+        if self._http is None:
+            return None
+        resp = await self._http.get(
+            f"/api/hls/{path}",
+            headers={"Authorization": f"Bearer {self._cfg.ha_token}"},
+        )
+        if resp.status_code != 200:
+            _LOGGER.warning("HA hls %s -> %s", path, resp.status_code)
+            return None
+        return resp.content, resp.headers.get("content-type", "application/octet-stream")
+
     async def camera_image(self, entity_id: str) -> bytes | None:
         """The camera's current still, as JPEG — Home Assistant's own proxy."""
         if self._http is None:

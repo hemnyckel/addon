@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import secrets
 import time
 import uuid
@@ -2276,6 +2277,26 @@ class State:
         }
 
 
+_HLS_URI_ATTR = re.compile(r'URI="([^"]+)"')
+
+
+def _rewrite_playlist(text: str, token: str) -> str:
+    """Give every URI in an HLS playlist the device token.
+
+    AVPlayer fetches the playlist without our bearer header, so the token has to
+    ride in the URLs. Home Assistant writes them relative to the playlist — which
+    is exactly the path our proxy mirrors — so a suffix is all it takes.
+    """
+    def with_token(uri: str) -> str:
+        separator = "&" if "?" in uri else "?"
+        return f"{uri}{separator}token={token}"
+
+    text = _HLS_URI_ATTR.sub(lambda m: f'URI="{with_token(m.group(1))}"', text)
+    lines = [with_token(line) if line and not line.startswith("#") else line
+             for line in text.splitlines()]
+    return "\n".join(lines) + "\n"
+
+
 def create_app(cfg: Config | None = None) -> FastAPI:
     cfg = cfg or load_config()
     state = State(cfg)
@@ -3453,6 +3474,61 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         if image is None:
             raise HTTPException(502, "the camera did not answer")
         return Response(content=image, media_type="image/jpeg",
+                        headers={"Cache-Control": "no-store"})
+
+    # -- kamera: levande ström -------------------------------------------------
+    def _device_for_camera(raw: str) -> dict[str, Any]:
+        """Auth for the camera routes: a bearer header *or* ?token=.
+
+        AVPlayer fetches playlists and segments itself and sends no headers, so
+        the token has to be able to ride in the URL.
+        """
+        token = raw.removeprefix("Bearer ").strip()
+        device = state.store.device(token) if token else None
+        if device is None:
+            raise HTTPException(401, "invalid device token")
+        found = dict(device)
+        if _guest_expired(found):
+            raise HTTPException(403, "guest access has expired")
+        return found
+
+    def _camera_door(door_id: str, device: dict[str, Any]) -> Door:
+        door = cfg.door(door_id)
+        if door is None:
+            raise HTTPException(404, "unknown door")
+        if device.get("role") == "guest" and door_id not in (_device_doors(device) or []):
+            raise HTTPException(403, "not your door")
+        if not door.snapshot_entity:
+            raise HTTPException(404, "no camera for this door")
+        return door
+
+    @api.get("/camera/{door_id}/stream")
+    async def camera_stream(door_id: str, token: str = "",
+                            authorization: str = Header(default="")) -> dict[str, Any]:
+        """Where the live view starts: an HLS path the app can hand to AVPlayer."""
+        device = _device_for_camera(token or authorization)
+        door = _camera_door(door_id, device)
+        url = await state.ha.camera_stream_url(door.snapshot_entity)
+        if not url:
+            raise HTTPException(502, "the camera has no stream")
+        return {"path": f"/api/camera/{door.id}/hls/{url.removeprefix('/api/hls/')}"}
+
+    @api.get("/camera/{door_id}/hls/{path:path}")
+    async def camera_hls(door_id: str, path: str, token: str = "") -> Response:
+        """Proxy Home Assistant's HLS — playlists and segments — unchanged in
+        shape, so relative URIs keep working, with the token added to each."""
+        device = _device_for_camera(token)
+        _camera_door(door_id, device)
+        if ".." in path or not re.fullmatch(r"[A-Za-z0-9._/-]+", path):
+            raise HTTPException(400, "bad path")
+        result = await state.ha.hls(path)
+        if result is None:
+            raise HTTPException(502, "the stream did not answer")
+        body, media_type = result
+        if path.endswith(".m3u8") or "mpegurl" in media_type:
+            body = _rewrite_playlist(body.decode("utf-8", "replace"), token).encode()
+            media_type = "application/vnd.apple.mpegurl"
+        return Response(content=body, media_type=media_type,
                         headers={"Cache-Control": "no-store"})
 
     # -- live activities (Lock Screen / Dynamic Island) ---------------------

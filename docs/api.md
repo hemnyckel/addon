@@ -203,6 +203,28 @@ A guest may only fetch snapshots for their own doors. Set `snapshot_entity` on
 the door (a `camera.*` entity) to enable it; without one the reminder is sent
 without a `snapshot` key.
 
+### The camera, live
+
+The garage sheet can show the camera as a stream instead of a still. Home
+Assistant's `camera/stream` is websocket-only, so the relay asks for it and hands
+the app a path that AVPlayer can play:
+
+```
+GET /camera/<door>/stream?token=<device_token>
+  -> 200 { "path": "/api/camera/garage/hls/<ha-token>/master_playlist.m3u8" }
+  -> 404 no camera for this door
+  -> 502 the camera has no stream
+
+GET /camera/<door>/hls/<path>?token=<device_token>
+  -> 200 the playlist or segment, proxied from Home Assistant
+```
+
+The proxy mirrors Home Assistant's own HLS paths, so the relative URIs inside a
+playlist keep working; every URI is given `?token=` on the way through, because
+AVPlayer fetches playlists and segments itself and sends no headers. Guests may
+only stream their own doors. The still (`/snapshot/<door>`) remains the fallback
+when a camera cannot stream.
+
 ## Live Activities
 
 While a door is unlocked, the relay keeps a Live Activity (Lock Screen +
