@@ -1,5 +1,16 @@
 # Ändringar
 
+## 0.10.30
+
+- **Kameraströmmen går över den anslutning vi redan har.** `camera/stream`
+  finns bara som websocket-kommando, och att öppna en *andra* websocket till
+  Home Assistant för varje blick på garaget var både långsammare och ömtåligare
+  — särskilt genom supervisor-proxyn, där en extra anslutning kan nekas. Nu
+  skickas kommandot på den befintliga händelseanslutningen och svaret plockas
+  upp av samma läsloop (id → väntande framtid, med timeout).
+- Ett misslyckat kommando loggas med orsak, så ett garageblad som faller tillbaka
+  på stillbilden går att förklara i add-onens logg.
+
 ## 0.10.29
 
 - **Levande kamera i garagebladet.** `GET /api/camera/<dörr>/stream` frågar

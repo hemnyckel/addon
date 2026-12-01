@@ -36,6 +36,11 @@ class HaClient:
         self._on_connected = on_connected
         self._connected = False
         self._http: httpx.AsyncClient | None = None
+        # The event websocket doubles as our command channel: one connection to
+        # Home Assistant, not one per request.
+        self._ws: Any = None
+        self._next_id = 10
+        self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
 
     @property
     def connected(self) -> bool:
@@ -66,6 +71,7 @@ class HaClient:
             if auth.get("type") != "auth_ok":
                 raise RuntimeError(f"Home Assistant auth failed: {auth.get('type')}")
             self._connected = True
+            self._ws = ws
             _LOGGER.info("Connected to Home Assistant")
             if self._on_connected is not None:
                 # The relay now knows Home Assistant is up; anything projecting
@@ -94,12 +100,24 @@ class HaClient:
                     {"id": 3, "type": "subscribe_events", "event_type": "hemsmart_lock"}
                 )
             )
-            async for raw in ws:
-                msg = json.loads(raw)
-                if msg.get("type") != "event":
-                    continue
-                event = msg["event"]
-                await self._on_event(event)
+            try:
+                async for raw in ws:
+                    msg = json.loads(raw)
+                    if msg.get("type") == "result" and msg.get("id") in self._pending:
+                        future = self._pending.pop(msg["id"])
+                        if not future.done():
+                            future.set_result(msg)
+                        continue
+                    if msg.get("type") != "event":
+                        continue
+                    event = msg["event"]
+                    await self._on_event(event)
+            finally:
+                self._ws = None
+                for future in self._pending.values():
+                    if not future.done():
+                        future.cancel()
+                self._pending.clear()
 
     async def call_service(self, domain: str, service: str, data: dict[str, Any]) -> bool:
         """Calls a Home Assistant service. Returns True when accepted (200)."""
@@ -193,29 +211,37 @@ class HaClient:
             return []
         return body if isinstance(body, list) else []
 
-    async def camera_stream_url(self, entity_id: str) -> str | None:
-        """Ask Home Assistant to start the camera's stream; return its HLS URL.
+    async def send_command(self, command: dict[str, Any],
+                           timeout: float = 10.0) -> dict[str, Any] | None:
+        """One request/response over the event websocket itself.
 
-        ``camera/stream`` exists only over the websocket, so this opens a short
-        session of its own instead of disturbing the event subscription.
+        Home Assistant has commands that exist nowhere else — ``camera/stream``
+        is one — and opening a second websocket for each of them is both slower
+        and more fragile than reusing the one we already keep open.
         """
-        ws_url = self._cfg.ha_url.replace("https://", "wss://").replace("http://", "ws://")
-        try:
-            async with websockets.connect(f"{ws_url}/api/websocket", max_size=None) as ws:
-                await ws.recv()
-                await ws.send(json.dumps({"type": "auth",
-                                          "access_token": self._cfg.ha_token}))
-                if json.loads(await ws.recv()).get("type") != "auth_ok":
-                    return None
-                await ws.send(json.dumps({"id": 1, "type": "camera/stream",
-                                          "entity_id": entity_id}))
-                while True:
-                    message = json.loads(await ws.recv())
-                    if message.get("id") == 1:
-                        return (message.get("result") or {}).get("url")
-        except Exception as err:  # noqa: BLE001 - a camera that will not stream
-            _LOGGER.warning("HA camera stream %s failed: %s", entity_id, err)
+        ws = self._ws
+        if ws is None:
+            _LOGGER.warning("HA command %s: not connected", command.get("type"))
             return None
+        self._next_id += 1
+        message_id = self._next_id
+        future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending[message_id] = future
+        try:
+            await ws.send(json.dumps({"id": message_id, **command}))
+            return await asyncio.wait_for(future, timeout)
+        except Exception as err:  # noqa: BLE001 - a command that did not answer
+            _LOGGER.warning("HA command %s failed: %s", command.get("type"), err)
+            return None
+        finally:
+            self._pending.pop(message_id, None)
+
+    async def camera_stream_url(self, entity_id: str) -> str | None:
+        """Ask Home Assistant to start the camera's stream; return its HLS URL."""
+        answer = await self.send_command({"type": "camera/stream", "entity_id": entity_id})
+        if answer is None:
+            return None
+        return (answer.get("result") or {}).get("url")
 
     async def hls(self, path: str) -> tuple[bytes, str] | None:
         """One HLS resource (playlist or segment), straight from Home Assistant."""
