@@ -235,30 +235,81 @@ def test_frigate_is_preferred_over_starting_a_home_assistant_stream(cfg):
     assert body["path"] == "/api/camera/garage/f/garageport/stream.m3u8"
 
 
-def test_the_frigate_master_is_proxied_with_the_token(cfg):
-    frigate = FakeFrigate()
+class FakeWindow:
+    """The relay's own window in front of go2rtc."""
+
+    def __init__(self) -> None:
+        self.opened: list[tuple[str, str]] = []
+        self.touched: list[str] = []
+
+    async def open(self, base: str, name: str):
+        self.opened.append((base, name))
+        return "SID"
+
+    def playlist(self, sid: str, token: str):
+        if sid != "SID":
+            return None
+        return ("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:3\n"
+                f"#EXTINF:0.500,\nsegment.m4s?id=SID&n=3&token={token}\n")
+
+    def touch(self, sid: str) -> bool:
+        self.touched.append(sid)
+        return sid == "SID"
+
+    async def stop(self) -> None:
+        return
+
+
+def test_the_frigate_master_points_at_our_own_window(cfg):
+    window = FakeWindow()
     app = make(cfg, FakeHa())
-    app.state.hmk.frigate = frigate
+    app.state.hmk.frigate = FakeFrigate()
+    app.state.hmk.hls = window
     with TestClient(app) as client:
         response = client.get(
             "/api/camera/garage/f/garageport/stream.m3u8?token=d1")
 
     assert response.status_code == 200
-    assert "playlist.m3u8?token=d1" in response.text
-    assert frigate.fetched[0][0].endswith("/api/stream.m3u8?src=garageport&mp4")
+    assert "hls/playlist.m3u8?id=SID&token=d1" in response.text
+    assert window.opened == [("http://frigate:1984", "garageport")]
 
 
-def test_a_part_of_the_stream_keeps_its_own_query(cfg):
+def test_the_window_playlist_is_served_with_the_token(cfg):
+    app = make(cfg, FakeHa())
+    app.state.hmk.frigate = FakeFrigate()
+    app.state.hmk.hls = FakeWindow()
+    with TestClient(app) as client:
+        response = client.get(
+            "/api/camera/garage/f/garageport/hls/playlist.m3u8?id=SID&token=d1")
+
+    assert response.status_code == 200
+    assert "#EXT-X-MEDIA-SEQUENCE:3" in response.text
+    assert "segment.m4s?id=SID&n=3&token=d1" in response.text
+
+
+def test_an_unknown_session_is_not_invented(cfg):
+    app = make(cfg, FakeHa())
+    app.state.hmk.frigate = FakeFrigate()
+    app.state.hmk.hls = FakeWindow()
+    with TestClient(app) as client:
+        response = client.get(
+            "/api/camera/garage/f/garageport/hls/playlist.m3u8?id=NOPE&token=d1")
+
+    assert response.status_code == 404
+
+
+def test_a_picture_keeps_its_own_query(cfg):
     frigate = FakeFrigate()
     app = make(cfg, FakeHa())
     app.state.hmk.frigate = frigate
+    app.state.hmk.hls = FakeWindow()
     with TestClient(app) as client:
         response = client.get(
-            "/api/camera/garage/f/garageport/hls/playlist.m3u8?id=ABC&token=d1")
+            "/api/camera/garage/f/garageport/hls/segment.m4s?id=SID&n=7&token=d1")
 
     assert response.status_code == 200
-    assert frigate.fetched[0] == ("http://frigate:1984/api/hls/playlist.m3u8",
-                                 {"id": "ABC"})
+    assert frigate.fetched[0] == ("http://frigate:1984/api/hls/segment.m4s",
+                                 {"id": "SID", "n": "7"})
 
 
 def test_the_frigate_proxy_needs_the_device_token(cfg):

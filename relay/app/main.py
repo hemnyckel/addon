@@ -26,7 +26,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 
-from . import __version__, avatar, energy, frigate, live, proximity, waste
+from . import __version__, avatar, energy, frigate, hls, live, proximity, waste
 from .apns import ApnsClient
 from .config import Config, Door, load_config, normalize_env
 from .events import from_ha
@@ -576,6 +576,8 @@ class State:
         self.warmer = StreamWarmer(self)
         # Frigate har kameran igång redan; därifrån kommer bilden snabbare.
         self.frigate = frigate.Source(cfg)
+        # go2rtc håller två segment; AVPlayer vill ha fler. Fönstret är vårt.
+        self.hls = hls.HlsWindow()
         # Who owns which Wi-Fi entity in Home Assistant, rebuilt when the
         # household changes (a new phone, a rename).
         self._wifi: HomeWifi | None = None
@@ -2346,6 +2348,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         alert_task.cancel()
         state.cancel_live_ends()
         await state.warmer.stop()
+        await state.hls.stop()
         await state.mqtt.stop()
         await state.apns.stop()
 
@@ -3514,6 +3517,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     @api.get("/camera/{door_id}/stream")
     async def camera_stream(door_id: str, token: str = "",
+                            source: str = "",
                             authorization: str = Header(default="")) -> dict[str, Any]:
         """Where the live view starts: an HLS path the app can hand to AVPlayer."""
         device = _device_for_camera(token or authorization)
@@ -3521,9 +3525,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
         # Frigate keeps the camera running all day, so go2rtc can answer at
         # once. Home Assistant spends seconds starting a stream of its own.
-        source = await state.frigate.resolve(door)
-        if source is not None:
-            _, name = source
+        origin = await state.frigate.resolve(door) if source != "homeassistant" else None
+        if origin is not None:
+            _, name = origin
             return {"path": f"/api/camera/{door.id}/f/{name}/stream.m3u8",
                     "source": "frigate"}
 
@@ -3560,24 +3564,44 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         _camera_door(door_id, device)
         if ".." in rest or not re.fullmatch(r"[A-Za-z0-9._/-]+", rest):
             raise HTTPException(400, "bad path")
+        door = _camera_door(door_id, device)
         base = state.frigate.base_for(door_id)
+        if base is None:
+            # The cache lives a minute; a long look outlives it.
+            await state.frigate.resolve(door)
+            base = state.frigate.base_for(door_id)
         if base is None:
             raise HTTPException(404, "no frigate stream for this door")
 
         passed = {k: v for k, v in request.query_params.items() if k != "token"}
+
         if rest == "stream.m3u8":
-            url = f"{base}/api/stream.m3u8?src={name}&mp4"
-            result = await state.frigate.fetch(url)
-        else:
-            result = await state.frigate.fetch(f"{base}/api/{rest}", passed or None)
+            sid = await state.hls.open(base, name)
+            if sid is None:
+                raise HTTPException(502, "the stream did not answer")
+            master = ("#EXTM3U\n#EXT-X-VERSION:3\n"
+                      "#EXT-X-STREAM-INF:BANDWIDTH=192000\n"
+                      f"hls/playlist.m3u8?id={sid}\n")
+            body = _rewrite_playlist(master, token).encode()
+            return Response(content=body, media_type="application/vnd.apple.mpegurl",
+                            headers={"Cache-Control": "no-store"})
+
+        if rest == "hls/playlist.m3u8":
+            sid = str(passed.get("id") or "")
+            playlist = state.hls.playlist(sid, token)
+            if playlist is None:
+                raise HTTPException(404, "this stream is not being followed")
+            return Response(content=playlist.encode(),
+                            media_type="application/vnd.apple.mpegurl",
+                            headers={"Cache-Control": "no-store"})
+
+        # The pictures themselves: init and segments, by number, straight from
+        # go2rtc — asking for them is what keeps it producing.
+        state.hls.touch(str(passed.get("id") or ""))
+        result = await state.frigate.fetch(f"{base}/api/{rest}", passed or None)
         if result is None:
             raise HTTPException(502, "the stream did not answer")
         body, media_type = result
-        if rest.endswith(".m3u8") or "mpegurl" in media_type:
-            body = _rewrite_playlist(
-                body.decode("utf-8", "replace"), token,
-                absolute_prefix=f"/api/camera/{door_id}/f/{name}/").encode()
-            media_type = "application/vnd.apple.mpegurl"
         return Response(content=body, media_type=media_type,
                         headers={"Cache-Control": "no-store"})
 

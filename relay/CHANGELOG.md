@@ -1,5 +1,20 @@
 # Ändringar
 
+## 0.10.35
+
+- **Reläet håller ett riktigt HLS-fönster framför go2rtc.** go2rtc har
+  alltid exakt två segment i sin spellista — en sekund — och producerar bara
+  medan någon hämtar bildrutor. hls.js startar på ett fragment, men AVPlayer
+  vägrar börja en live-ström som är så tunn, så appen blev stående på sin
+  stillbild med en fullt frisk ström bakom. Reläet följer nu go2rtc:s
+  rullande lista, minns de senaste åtta segmenten och serverar en spellista
+  som är djup nog för en försiktig spelare. Bildrutorna hämtas fortfarande
+  direkt från go2rtc — det är det som får den att producera.
+- `/camera/<dörr>/stream?source=homeassistant` tvingar Home Assistants väg,
+  användbart när en klient inte klarar Frigates ström.
+- Proxyn löser om Frigate-adressen när minnescachen gått ut, i stället för
+  att svara 404 mitt i en titt.
+
 ## 0.10.34
 
 - **Livebilden kan komma från Frigate.** Finns Frigate med go2rtc i
