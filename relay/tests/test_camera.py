@@ -180,3 +180,24 @@ def test_a_segment_alone_does_not_start_warming(cfg):
         warmer = app.state.hmk.warmer
 
         assert "garage" not in warmer._paths
+
+def test_the_probe_needs_a_device(cfg):
+    app = make(cfg, FakeHa())
+    with TestClient(app) as client:
+        assert client.get("/api/camera/garage/probe").status_code == 401
+
+
+def test_a_door_without_a_camera_cannot_be_probed(cfg):
+    app = make(cfg, FakeHa())
+    with TestClient(app) as client:
+        assert client.get("/api/camera/front/probe?token=d1").status_code == 404
+
+
+def test_the_probe_says_what_it_tried(cfg):
+    app = make(cfg, FakeHa())
+    with TestClient(app) as client:
+        body = client.get("/api/camera/garage/probe?token=d1").json()
+
+    assert body["door"] == "garage"
+    assert body["names"][0] == "garageport"
+    assert body["tried"], "den ska ha försökt något"

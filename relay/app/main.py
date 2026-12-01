@@ -26,7 +26,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 
-from . import __version__, avatar, energy, live, proximity, waste
+from . import __version__, avatar, energy, frigate, live, proximity, waste
 from .apns import ApnsClient
 from .config import Config, Door, load_config, normalize_env
 from .events import from_ha
@@ -3516,6 +3516,18 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         if not url:
             raise HTTPException(502, "the camera has no stream")
         return {"path": f"/api/camera/{door.id}/hls/{url.removeprefix('/api/hls/')}"}
+
+    @api.get("/camera/{door_id}/probe")
+    async def camera_probe(door_id: str, token: str = "",
+                           authorization: str = Header(default="")) -> dict[str, Any]:
+        """What answers where: is there a Frigate whose stream we could use?
+
+        The add-on network is the only place its ports are reachable, so this
+        is the one honest way to find out rather than guess from the outside.
+        """
+        device = _device_for_camera(token or authorization)
+        door = _camera_door(door_id, device)
+        return await frigate.probe(cfg, door)
 
     @api.get("/camera/{door_id}/hls/{path:path}")
     async def camera_hls(door_id: str, path: str, request: Request,

@@ -203,6 +203,24 @@ A guest may only fetch snapshots for their own doors. Set `snapshot_entity` on
 the door (a `camera.*` entity) to enable it; without one the reminder is sent
 without a `snapshot` key.
 
+### Is there a Frigate we could stream from?
+
+Frigate keeps its cameras running all day, so its go2rtc can answer with a live
+playlist at once — Home Assistant instead spends seconds starting a stream of
+its own and drops it when nobody watches. Frigate's ports are usually not
+published on the host, so only the add-on network can reach it. The relay
+therefore probes the likely addresses and reports what answered:
+
+```
+GET /camera/<door>/probe?token=<device_token>
+  -> 200 { "door": "garage", "names": ["garageport", "garage"], "tried": [...] }
+```
+
+`tried` lists every URL, its status, any stream names go2rtc reported, and the
+first lines of a playlist when one answered. Set `frigate_url` (or
+`HEMNYCKEL_FRIGATE_URL`) to point at a specific address; otherwise the usual
+add-on names are tried on go2rtc's port 1984 and Frigate's 5000.
+
 ### The camera, live
 
 The garage sheet can show the camera as a stream instead of a still. Home

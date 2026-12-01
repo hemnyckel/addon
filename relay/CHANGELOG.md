@@ -1,5 +1,15 @@
 # Ändringar
 
+## 0.10.33
+
+- **Sond för Frigate/go2rtc.** Frigate håller kamerorna igång dygnet runt och
+  kan därför ge en levande ström direkt, där Home Assistant behöver flera
+  sekunder för att starta en egen. Frigates portar är normalt inte
+  publicerade på värden — bara nåbara inifrån add-onnätet — så reläet provar
+  de vanliga adresserna och rapporterar vad som svarar:
+  `GET /api/camera/<dörr>/probe`. Ingen ström används än; sonden finns för att
+  veta vilken väg som fungerar i det här hemmet innan något kopplas om.
+
 ## 0.10.32
 
 - **En tittad kameraström hålls varm i 30 sekunder.** Att starta strömmen i
