@@ -1,5 +1,15 @@
 # Ändringar
 
+## 0.10.31
+
+- **Spelarens LL-HLS-fråga går vidare till Home Assistant.** En lågLatens-
+  spelare ber om en *blockerande* omladdning (`_HLS_msn`/`_HLS_part`) och
+  förväntar sig att servern håller svaret tills sekvensen finns. Proxyn
+  svalde parametrarna och svarade "inget nytt" direkt — spelaren blev stående
+  på sin sista bildruta medan tidslinjen stod still. Nu följer `_HLS_*` med
+  oförändrade till Home Assistant, och en blockerande läsning får längre
+  tidsgräns (40 s) än ett segment (15 s).
+
 ## 0.10.30
 
 - **Kameraströmmen går över den anslutning vi redan har.** `camera/stream`

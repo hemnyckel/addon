@@ -49,8 +49,9 @@ class FakeHa:
             return None
         return "/api/hls/abc123/master_playlist.m3u8"
 
-    async def hls(self, path: str):
+    async def hls(self, path: str, params: dict | None = None):
         self.requested.append(path)
+        self.params = params
         if path.endswith("master_playlist.m3u8"):
             return MASTER.encode(), "application/vnd.apple.mpegurl"
         if path.endswith("playlist.m3u8"):
@@ -142,3 +143,21 @@ def test_a_path_that_tries_to_escape_is_refused(cfg):
         response = client.get("/api/camera/garage/hls/abc123/%2E%2E/secret?token=d1")
 
     assert response.status_code in (400, 404)
+
+def test_the_players_hls_query_is_handed_on(cfg):
+    ha = FakeHa()
+    app = make(cfg, ha)
+    with TestClient(app) as client:
+        client.get("/api/camera/garage/hls/abc123/playlist.m3u8"
+                   "?token=d1&_HLS_msn=12&_HLS_part=3")
+
+    assert ha.params == {"_HLS_msn": "12", "_HLS_part": "3"}
+
+
+def test_a_plain_segment_request_carries_no_hls_query(cfg):
+    ha = FakeHa()
+    app = make(cfg, ha)
+    with TestClient(app) as client:
+        client.get("/api/camera/garage/hls/abc123/segment/0.m4s?token=d1")
+
+    assert ha.params is None

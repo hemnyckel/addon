@@ -3514,14 +3514,23 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return {"path": f"/api/camera/{door.id}/hls/{url.removeprefix('/api/hls/')}"}
 
     @api.get("/camera/{door_id}/hls/{path:path}")
-    async def camera_hls(door_id: str, path: str, token: str = "") -> Response:
+    async def camera_hls(door_id: str, path: str, request: Request,
+                         token: str = "") -> Response:
         """Proxy Home Assistant's HLS — playlists and segments — unchanged in
-        shape, so relative URIs keep working, with the token added to each."""
+        shape, so relative URIs keep working, with the token added to each.
+
+        The player's ``_HLS_*`` query is handed on as it is: low-latency HLS
+        asks for a blocking reload (``_HLS_msn``), and a proxy that swallows
+        it answers "nothing new" at once — a player then sits on its last
+        frame instead of playing.
+        """
         device = _device_for_camera(token)
         _camera_door(door_id, device)
         if ".." in path or not re.fullmatch(r"[A-Za-z0-9._/-]+", path):
             raise HTTPException(400, "bad path")
-        result = await state.ha.hls(path)
+        hls_params = {k: v for k, v in request.query_params.items()
+                      if k.startswith("_HLS_")}
+        result = await state.ha.hls(path, hls_params or None)
         if result is None:
             raise HTTPException(502, "the stream did not answer")
         body, media_type = result

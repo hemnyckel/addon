@@ -243,13 +243,22 @@ class HaClient:
             return None
         return (answer.get("result") or {}).get("url")
 
-    async def hls(self, path: str) -> tuple[bytes, str] | None:
-        """One HLS resource (playlist or segment), straight from Home Assistant."""
+    async def hls(self, path: str,
+                  params: dict[str, str] | None = None) -> tuple[bytes, str] | None:
+        """One HLS resource (playlist or segment), straight from Home Assistant.
+
+        ``params`` carries the player's ``_HLS_*`` query untouched: a playlist
+        reload with ``_HLS_msn`` is a *blocking* read that Home Assistant holds
+        until the segment exists, so it gets a longer timeout than a segment.
+        """
         if self._http is None:
             return None
+        blocking = bool(params and "_HLS_msn" in params)
         resp = await self._http.get(
             f"/api/hls/{path}",
             headers={"Authorization": f"Bearer {self._cfg.ha_token}"},
+            params=params or None,
+            timeout=40.0 if blocking else 15.0,
         )
         if resp.status_code != 200:
             _LOGGER.warning("HA hls %s -> %s", path, resp.status_code)
