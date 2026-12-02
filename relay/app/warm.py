@@ -28,7 +28,11 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 # and where the parts are named inside a playlist. The nudge never starts while
 # someone is watching: a player that asks for a blocking reload must not have
 # the relay fetching parts of the same session behind its back.
-WARM_SECONDS = 30.0
+# Five minutes: a door is looked at in bursts — leave the house, come back,
+# check again — and Home Assistant spends several seconds starting a stream of
+# its own. Keeping the session warm costs a remux of a camera that is already
+# recording, so the window is generous.
+WARM_SECONDS = 300.0
 WARM_INTERVAL = 0.5
 WARM_IDLE = 2.5
 _URI = re.compile(r'URI="([^"]+)"')

@@ -1,5 +1,12 @@
 # Ändringar
 
+## 0.10.39
+
+- **Strömmen hålls varm i fem minuter i stället för trettio sekunder.** En port
+  tittas på i skurar — gå ut, kom tillbaka, titta igen — och Home Assistant
+  behöver flera sekunder för att starta en egen ström. Kameran spelas redan in
+  dygnet runt, så en längre varm period kostar bara en remux.
+
 ## 0.10.38
 
 - **Fönstret förfylls direkt.** go2rtc visar bara två segment i spellistan men
