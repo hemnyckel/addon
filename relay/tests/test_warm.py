@@ -52,7 +52,7 @@ def test_an_empty_playlist_has_nothing_to_fetch():
 
 async def test_the_stream_is_kept_alive_with_playlist_and_picture():
     ha = RecordingHa()
-    warmer = StreamWarmer(FakeState(ha), keep=0.2, interval=0.02)  # type: ignore[arg-type]
+    warmer = StreamWarmer(FakeState(ha), keep=0.2, interval=0.02, idle=0.0)  # type: ignore[arg-type]
 
     warmer.touch("garage", "abc/playlist.m3u8")
     await asyncio.sleep(0.13)
@@ -64,7 +64,7 @@ async def test_the_stream_is_kept_alive_with_playlist_and_picture():
 
 async def test_warming_stops_on_its_own():
     ha = RecordingHa()
-    warmer = StreamWarmer(FakeState(ha), keep=0.08, interval=0.02)  # type: ignore[arg-type]
+    warmer = StreamWarmer(FakeState(ha), keep=0.08, interval=0.02, idle=0.0)  # type: ignore[arg-type]
 
     warmer.touch("garage", "abc/playlist.m3u8")
     await asyncio.sleep(0.2)
@@ -78,7 +78,7 @@ async def test_warming_stops_on_its_own():
 
 async def test_a_master_playlist_is_not_the_session():
     ha = RecordingHa()
-    warmer = StreamWarmer(FakeState(ha), keep=0.2, interval=0.02)  # type: ignore[arg-type]
+    warmer = StreamWarmer(FakeState(ha), keep=0.2, interval=0.02, idle=0.0)  # type: ignore[arg-type]
 
     warmer.touch("garage", "abc/master_playlist.m3u8")
     await asyncio.sleep(0.1)
@@ -89,7 +89,7 @@ async def test_a_master_playlist_is_not_the_session():
 
 async def test_touching_again_extends_the_warm_window():
     ha = RecordingHa()
-    warmer = StreamWarmer(FakeState(ha), keep=0.12, interval=0.02)  # type: ignore[arg-type]
+    warmer = StreamWarmer(FakeState(ha), keep=0.12, interval=0.02, idle=0.0)  # type: ignore[arg-type]
 
     warmer.touch("garage", "abc/playlist.m3u8")
     await asyncio.sleep(0.08)
@@ -102,10 +102,22 @@ async def test_touching_again_extends_the_warm_window():
 
 async def test_a_stream_that_stopped_answering_is_left_alone():
     ha = RecordingHa(answer=False)
-    warmer = StreamWarmer(FakeState(ha), keep=5.0, interval=0.02)  # type: ignore[arg-type]
+    warmer = StreamWarmer(FakeState(ha), keep=5.0, interval=0.02, idle=0.0)  # type: ignore[arg-type]
 
     warmer.touch("garage", "abc/playlist.m3u8")
     await asyncio.sleep(0.1)
 
     assert len(ha.paths) == 1, "ett nej räcker — ingen mening att tjata"
+    await warmer.stop()
+
+async def test_the_relay_keeps_out_of_the_way_while_someone_watches():
+    ha = RecordingHa()
+    warmer = StreamWarmer(FakeState(ha), keep=5.0, interval=0.01, idle=0.2)  # type: ignore[arg-type]
+
+    # Spelaren frågar hela tiden — då ska värmaren inte röra sessionen.
+    for _ in range(10):
+        warmer.touch("garage", "abc/playlist.m3u8")
+        await asyncio.sleep(0.02)
+
+    assert ha.paths == [], "ingen pollning medan en spelare tittar"
     await warmer.stop()

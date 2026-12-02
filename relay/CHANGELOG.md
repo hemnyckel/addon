@@ -1,5 +1,13 @@
 # Ändringar
 
+## 0.10.37
+
+- **Värmaren rör inte sessionen medan någon tittar.** Den pollade playlisten
+  och nyaste bildrutan varannan sekund även när appen spelade samma ström —
+  och appens AVPlayer stannade då efter första bildrutan. Nu börjar värmaren
+  först efter 2,5 sekunders tystnad, alltså när bladet stängts, och håller
+  sedan strömmen varm som förut.
+
 ## 0.10.36
 
 - **Home Assistant är standardvägen igen.** Frigates ström visade sig inte

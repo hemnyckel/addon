@@ -25,9 +25,12 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from .main import State
 
 # How long a stream stays warm after the last request, how often it is nudged,
-# and where the parts are named inside a playlist.
+# and where the parts are named inside a playlist. The nudge never starts while
+# someone is watching: a player that asks for a blocking reload must not have
+# the relay fetching parts of the same session behind its back.
 WARM_SECONDS = 30.0
-WARM_INTERVAL = 2.0
+WARM_INTERVAL = 0.5
+WARM_IDLE = 2.5
 _URI = re.compile(r'URI="([^"]+)"')
 
 
@@ -52,14 +55,17 @@ def newest_part(playlist: str, directory: str) -> str | None:
 
 class StreamWarmer:
     def __init__(self, state: State, *,
-                 keep: float = WARM_SECONDS, interval: float = WARM_INTERVAL) -> None:
+                 keep: float = WARM_SECONDS, interval: float = WARM_INTERVAL,
+                 idle: float = WARM_IDLE) -> None:
         self._state = state
         self._keep = keep
         self._interval = interval
+        self._idle = idle
         # The variant playlist is the session; the master is a table of
         # contents and polls it to no effect.
         self._paths: dict[str, str] = {}
         self._until: dict[str, float] = {}
+        self._last: dict[str, float] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
 
     def touch(self, door_id: str, path: str) -> None:
@@ -68,6 +74,7 @@ class StreamWarmer:
             return
         self._paths[door_id] = path
         self._until[door_id] = time.monotonic() + self._keep
+        self._last[door_id] = time.monotonic()
         task = self._tasks.get(door_id)
         if task is None or task.done():
             self._tasks[door_id] = asyncio.create_task(self._run(door_id))
@@ -76,8 +83,12 @@ class StreamWarmer:
         try:
             while True:
                 await asyncio.sleep(self._interval)
-                if time.monotonic() >= self._until.get(door_id, 0.0):
+                now = time.monotonic()
+                if now >= self._until.get(door_id, 0.0):
                     return
+                # Någon tittar: rör inte sessionen medan spelaren gör det.
+                if now - self._last.get(door_id, 0.0) < self._idle:
+                    continue
                 path = self._paths.get(door_id)
                 if not path:
                     return
