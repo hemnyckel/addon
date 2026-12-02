@@ -585,6 +585,9 @@ class State:
         # When the household was last read: the map is rebuilt when it changes,
         # but not on every state change Home Assistant sends.
         self._wifi_checked = 0.0
+        # Vilken väg kamerabilden togs senast, per dörr: frigate eller
+        # homeassistant. Utan det får man gissa vilken som användes.
+        self.camera_sources: dict[str, str] = {}
         self.pair_code = ""
         self.pair_expires = 0.0
         self.new_pair_code()
@@ -664,6 +667,7 @@ class State:
             "journal_read_at": read_at,
             "journal_ok": ok,
             "events": self.store.event_count(),
+            "camera_sources": dict(self.camera_sources),
         }
 
     async def on_ha_connected(self) -> None:
@@ -3530,12 +3534,14 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         origin = await state.frigate.resolve(door) if source == "frigate" else None
         if origin is not None:
             _, name = origin
+            state.camera_sources[door.id] = "frigate"
             return {"path": f"/api/camera/{door.id}/f/{name}/stream.m3u8",
                     "source": "frigate"}
 
         url = await state.ha.camera_stream_url(door.snapshot_entity)
         if not url:
             raise HTTPException(502, "the camera has no stream")
+        state.camera_sources[door.id] = "homeassistant"
         return {"path": f"/api/camera/{door.id}/hls/{url.removeprefix('/api/hls/')}",
                 "source": "homeassistant"}
 

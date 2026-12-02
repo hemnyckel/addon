@@ -77,8 +77,35 @@ class HlsWindow:
             session = _Session(base=base, sid=sid)
             self._sessions[sid] = session
             session.task = asyncio.create_task(self._follow(session))
+            # go2rtc behåller flera sekunder bakåt även om spellistan bara
+            # visar två. Fyll fönstret på en gång så spelaren slipper vänta.
+            await self._prime(session)
         session.last_seen = time.monotonic()
         return sid
+
+    async def _prime(self, session: _Session) -> None:
+        """Collect the segments go2rtc still has, oldest first, up to a window."""
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as http:
+                playlist = await http.get(
+                    f"{session.base}/api/hls/playlist.m3u8?id={session.sid}")
+                if playlist.status_code != 200:
+                    return
+                self._merge(session, playlist.text)
+                if not session.segments:
+                    return
+                first = min(segment.n for segment in session.segments)
+                for n in range(first - 1, first - self.CAPACITY, -1):
+                    if n < 0:
+                        break
+                    answer = await http.get(
+                        f"{session.base}/api/hls/segment.m4s?id={session.sid}&n={n}")
+                    if answer.status_code != 200:
+                        break
+                    session.segments.insert(0, _Segment(n=n, duration=0.5))
+                del session.segments[:-self.CAPACITY]
+        except httpx.HTTPError:
+            return
 
     def playlist(self, sid: str, token: str) -> str | None:
         """The window, as a playlist a careful player can start from."""

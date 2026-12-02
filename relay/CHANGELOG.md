@@ -1,5 +1,14 @@
 # Ändringar
 
+## 0.10.38
+
+- **Fönstret förfylls direkt.** go2rtc visar bara två segment i spellistan men
+  behåller flera sekunder bakåt. När en session öppnas hämtas de äldre
+  segmenten in på en gång, så spelaren har djup nog att starta utan att vänta
+  på att fönstret ska växa fram.
+- **`/health` säger vilken kameraväg som användes** (`camera_sources`), så det
+  går att se om bilden kom från Frigate eller Home Assistant utan att gissa.
+
 ## 0.10.37
 
 - **Värmaren rör inte sessionen medan någon tittar.** Den pollade playlisten
