@@ -13,6 +13,8 @@ from .test_main import FakeApns
 
 CLOSED_SENSOR = "binary_sensor.port_stangd"
 OPEN_SENSOR = "binary_sensor.port_oppen"
+CLOSED_CONTACT = "binary_sensor.port_stangd_kontakt"
+OPEN_CONTACT = "binary_sensor.port_oppen_kontakt"
 MOVING_SENSOR = "binary_sensor.port_i_rorelse"
 OPEN_BUTTON = "button.port_oppna"
 CLOSE_BUTTON = "button.port_stang"
@@ -90,6 +92,50 @@ def test_a_garage_reports_its_kind_and_position(garage_cfg):
     assert door["open"] is False
     assert door["moving"] is False
     assert door["locked"] is None
+    assert door["garage_position"] is None
+
+
+@pytest.mark.parametrize(("closed", "opened", "expected"), [
+    ("off", "on", "closed"),
+    ("on", "off", "open"),
+    ("on", "on", "between"),
+    ("off", "off", "conflict"),
+    ("off", "unavailable", "unknown"),
+    ("unknown", "off", "unknown"),
+])
+def test_wireless_contacts_report_display_position(garage_cfg, closed, opened, expected):
+    door = garage_cfg.doors[0]
+    door.closed_contact = CLOSED_CONTACT
+    door.open_contact = OPEN_CONTACT
+    state = make_state(garage_cfg, FakeHa({CLOSED_CONTACT: closed, OPEN_CONTACT: opened}))
+
+    snapshot = asyncio.run(state.door_state(door))
+
+    assert snapshot["garage_position"] == expected
+
+
+def test_a_partial_contact_pair_does_not_report_an_end_position(garage_cfg):
+    door = garage_cfg.doors[0]
+    door.closed_contact = CLOSED_CONTACT
+    state = make_state(garage_cfg, FakeHa({CLOSED_CONTACT: "off"}))
+
+    assert asyncio.run(state.door_state(door))["garage_position"] == "unknown"
+
+
+def test_wireless_contacts_do_not_override_the_wired_position_for_commands(garage_cfg):
+    door = garage_cfg.doors[0]
+    door.closed_contact = CLOSED_CONTACT
+    door.open_contact = OPEN_CONTACT
+    ha = FakeHa({**closed(), CLOSED_CONTACT: "on", OPEN_CONTACT: "off"})
+    state = make_state(garage_cfg, ha)
+
+    snapshot = asyncio.run(state.door_state(door))
+    result = asyncio.run(state.do_action("garage", "close"))
+
+    assert snapshot["garage_position"] == "open"
+    assert snapshot["open"] is False
+    assert result == {"ok": False, "confirmed": False, "detail": "already closed"}
+    assert ha.calls == []
 
 
 def test_a_door_between_the_sensors_is_unknown_not_closed(garage_cfg):

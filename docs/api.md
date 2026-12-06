@@ -144,6 +144,37 @@ they are still being mounted: give it `moving_sensor` and `pulse_button` only,
 and the app offers a single *Activate* action instead of guessing a position.
 The open-too-long reminder needs the sensors and stays quiet until they exist.
 
+#### Optional wireless end positions for display
+
+To try two IKEA MYGGBETT contacts (Matter over Thread), add their actual Home
+Assistant binary-sensor IDs to the existing garage entry under `doors`:
+
+```yaml
+closed_contact: binary_sensor.garageport_myggbett_stangd
+open_contact: binary_sensor.garageport_myggbett_oppen
+```
+
+Mount `closed_contact` so its magnet is next to it only when the door is fully
+closed, and `open_contact` so its magnet is next to it only when the door is
+fully open. The raw Home Assistant contact state is `off` when the magnet is
+present and `on` when it is away. No template or inversion in Home Assistant
+is needed for these two options.
+
+`GET /state` reports the result separately as `garage_position`:
+
+| `closed_contact` | `open_contact` | `garage_position` |
+|---|---|---|
+| `off` | `on` | `closed` |
+| `on` | `off` | `open` |
+| `on` | `on` | `between` |
+| `off` | `off` | `conflict` |
+| Either missing, unknown or unavailable | | `unknown` |
+
+These contacts supply the displayed position. The local `closed_sensor` and
+`open_sensor` still supply `open` and `tracking` for command selection, event
+attribution and open-too-long reminders. Leaving both contact options unset
+keeps the existing behavior.
+
 Four actions, each one button press:
 
 ```

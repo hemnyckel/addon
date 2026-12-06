@@ -1,5 +1,10 @@
 # Ändringar
 
+## 0.10.42
+
+- Garageportens läge kan visas med två trådlösa ändlägeskontakter. Motorns
+  styrning fortsätter använda ESPHome och dess lokala spärrar.
+
 ## 0.10.41
 
 - När den sista telefonen tas bort spärras den direkt. Låskoder som inte

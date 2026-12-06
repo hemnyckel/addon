@@ -42,6 +42,8 @@ class Door:
     # 0/None = använd det globala värdet; negativt = av för den här dörren.
     open_alert_minutes: int | None = None
     snapshot_entity: str | None = None     # camera.* som ger en bild
+    closed_contact: str | None = None      # lägesvisning: "off" när porten är helt stängd
+    open_contact: str | None = None        # lägesvisning: "off" när porten är helt öppen
 
     @property
     def is_garage(self) -> bool:

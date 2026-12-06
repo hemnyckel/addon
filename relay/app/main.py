@@ -1756,6 +1756,28 @@ class State:
             position = None
         return {"open": position, "moving": moving}
 
+    async def _garage_contact_position(self, door: Door) -> str | None:
+        """Läs trådlösa ändlägen för visning. En dörrkontakt är av vid magneten."""
+        if not (door.closed_contact or door.open_contact):
+            return None
+        if not door.closed_contact or not door.open_contact or door.closed_contact == door.open_contact:
+            return "unknown"
+        try:
+            closed_end_open, open_end_open = await asyncio.gather(
+                self._entity_on(door.closed_contact), self._entity_on(door.open_contact),
+            )
+        except HTTPError:
+            return "unknown"
+        if closed_end_open is None or open_end_open is None:
+            return "unknown"
+        if not closed_end_open and not open_end_open:
+            return "conflict"
+        if not closed_end_open:
+            return "closed"
+        if not open_end_open:
+            return "open"
+        return "between"
+
     async def _do_garage_action(self, door: Door, action: str,
                                 device: dict[str, Any] | None) -> dict[str, Any]:
         """Press one of the port's buttons — the device owns the interlocks.
@@ -1812,6 +1834,7 @@ class State:
     async def door_state(self, door: Door) -> dict[str, Any]:
         if door.is_garage:
             garage = await self._garage_state(door)
+            contact_position = await self._garage_contact_position(door)
             return {
                 "id": door.id, "name": door.name, "kind": "garage",
                 "locked": None,
@@ -1820,6 +1843,7 @@ class State:
                 # Utan dem är appen blind med flit — och erbjuder "aktivera"
                 # i stället för att gissa ett läge.
                 "tracking": bool(door.closed_sensor and door.open_sensor),
+                "garage_position": contact_position,
                 "last_event": self.store.last_event(door.id),
             }
         locked = None
