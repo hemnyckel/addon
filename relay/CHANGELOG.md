@@ -1,5 +1,12 @@
 # Ändringar
 
+## 0.10.45
+
+- De trådlösa portgivarna journalför när porten börjar öppnas eller stängas
+  och när den når ett ändläge, även om den återvänder till samma ändläge.
+  Utan ett matchande appkommando märks körningen ”Fysisk knapp (antagen)”
+  utan personnamn. Pushnotiser skickas fortfarande vid bekräftade ändlägen.
+
 ## 0.10.44
 
 - Ägare tilldelar garageporten per person. Familj och gäster får portåtkomst

@@ -121,6 +121,13 @@ Utan tilldelning visas inte porten i tillstånd eller historik, och styrning och
 kamera nekas. Gästens tilldelning är appåtkomst, omfattas av gästens schema och
 slutdatum och skriver ingen kod till ett fysiskt lås.
 
+Från relä 0.10.45 journalför det trådlösa kontaktparet både start
+(`garage_opening`/`garage_closing`, `door_open: null`) och bekräftat ändläge
+(`unlock`/`lock`). Garagehändelser har `kind: "garage"`. Utan ett matchande
+appkommando får händelsen `source: "garage_local"` och inget personnamn.
+Kontakterna visar riktningen från ett ändläge; de kan inte skilja en fysisk
+knapp från en fjärrkontroll eller avgöra rörelser som sker helt mellan givarna.
+
 A motorised garage door is not a lock: it is open, closed, or somewhere between
 the two, and it is driven by impulses rather than by a lock/unlock command. Such
 a door is configured with `kind: "garage"` instead of `lock_entity`, and the

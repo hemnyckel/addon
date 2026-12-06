@@ -146,12 +146,7 @@ def from_hemsmart(cfg: Config, event: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def from_garage(cfg: Config, event: dict[str, Any]) -> dict[str, Any] | None:
-    """A garage door has no journal — its two end-of-travel sensors are the news.
-
-    Only the *positive* edge becomes an event: the door arriving at an end
-    position. The negative edge (leaving it) is the same journey seen from the
-    other side, and turning both into events would double every opening.
-    """
+    """Äldre kabelgivare rapporterar ankomst; kontaktparet hanteras i reläet."""
     data = event.get("data") or {}
     entity_id = str(data.get("entity_id") or "")
     door = cfg.door_by_garage_sensor(entity_id)
@@ -179,6 +174,12 @@ def garage_arrival(door: Door, opened: bool, timestamp: float) -> dict[str, Any]
         "method": _method_text("unattributed"),
         "door_open": opened,
     }
+
+
+def garage_departure(door: Door, opening: bool, timestamp: float) -> dict[str, Any]:
+    event = garage_arrival(door, opening, timestamp)
+    event.update(action="garage_opening" if opening else "garage_closing", door_open=None)
+    return event
 
 
 def from_ha(cfg: Config, event: dict[str, Any]) -> dict[str, Any] | None:

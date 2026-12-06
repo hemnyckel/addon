@@ -31,7 +31,7 @@ from httpx import HTTPError
 from . import __version__, avatar, energy, live, proximity, waste
 from .apns import ApnsClient
 from .config import Config, Door, load_config, normalize_env
-from .events import _to_epoch, from_ha, garage_arrival
+from .events import _to_epoch, from_ha, garage_arrival, garage_departure
 from .ha import HaClient
 from .mqtt import MqttBridge
 from .store import EVENTS_MAX, Store
@@ -57,6 +57,7 @@ _LIVE_LINGER = 60
 # How long an app-initiated action stays eligible for attribution.
 _ATTRIBUTION_TTL = 20
 _GARAGE_ATTRIBUTION_TTL = 40
+_GARAGE_DEPARTURE_ATTRIBUTION_TTL = 8
 # Method text shown for an action the app caused.
 _APP_METHOD = "App"
 # A garage door is driven by impulses: the ESPHome device owns the interlock
@@ -605,6 +606,7 @@ class State:
         self._open_alerted: set[str] = set()
         self._garage_quiet_since: dict[str, float | None] = {}
         self._garage_arrivals: dict[str, asyncio.Task[None]] = {}
+        self._garage_app_travel: dict[str, tuple[str, dict[str, Any]]] = {}
         self._garage_commands = {door.id: asyncio.Lock() for door in cfg.doors if door.is_garage}
         # Pairing attempts per client, to bound brute force.
         self._pair_attempts: dict[str, list[float]] = {}
@@ -790,7 +792,7 @@ class State:
             if event.get("event_type") == "state_changed":
                 # En låsändring läses live i /state och blir aldrig en händelse.
                 # Det som är värt att behålla här är en telefon som landar på
-                # hemmanätet (närvaro) — och en garageport som når ett ändläge.
+                # hemmanätet (närvaro) — och portens ändlägeskontakter.
                 self.note_wifi_state(event)
                 self._schedule_garage_arrival(event)
             mapped = from_ha(self.cfg, event)
@@ -830,14 +832,15 @@ class State:
         if task is not None:
             task.cancel()
         timestamp = _to_epoch(event.get("time_fired_ts") or event.get("time_fired"))
-        arrival = None
-        if before == "on" and after == "off":
-            arrival = "open" if entity_id == door.open_contact else "closed"
+        end = "open" if entity_id == door.open_contact else "closed"
+        arrival = end if (before, after) == ("on", "off") else None
+        departure = end if (before, after) == ("off", "on") else None
         self._garage_arrivals[door.id] = asyncio.create_task(
-            self._confirm_garage_position(door, arrival, timestamp)
+            self._confirm_garage_position(door, arrival, departure, timestamp)
         )
 
-    async def _confirm_garage_position(self, door: Door, arrival: str | None, timestamp: float) -> None:
+    async def _confirm_garage_position(self, door: Door, arrival: str | None,
+                                       departure: str | None, timestamp: float) -> None:
         try:
             await asyncio.sleep(_GARAGE_END_SETTLE)
             position = await self._garage_contact_position(door)
@@ -853,17 +856,50 @@ class State:
             self._garage_quiet_since.pop(door.id, None)
             self._open_alerted.discard(door.id)
         previous = self.store.last_event(door.id)
-        opened = position == "open"
+        if previous is not None and timestamp <= previous["ts"]:
+            return
         try:
-            if position == arrival and (previous is None or previous["door_open"] is not opened):
-                await self._record_door_event(garage_arrival(door, opened, timestamp),
-                                              broadcast=False)
-            elif self.cfg.live_enabled:
+            if position == "between" and departure:
+                opening = departure == "closed"
+                event = garage_departure(door, opening, timestamp)
+                if previous is None or previous["action"] != event["action"]:
+                    target = "unlock" if opening else "lock"
+                    pending = self._pending_attributions.pop((door.id, target), None)
+                    self._pending_attributions.pop((door.id, "lock" if opening else "unlock"), None)
+                    self._garage_app_travel.pop(door.id, None)
+                    if pending and 0 <= timestamp - pending["requested"] <= _GARAGE_DEPARTURE_ATTRIBUTION_TTL:
+                        self._garage_app_travel[door.id] = (target, pending)
+                    else:
+                        pending = None
+                    self._set_garage_source(event, pending)
+                    await self._record_door_event(event, arrival=False)
+            elif position == arrival:
+                travel = self._garage_app_travel.pop(door.id, None)
+                opened = position == "open"
+                if previous is None or previous["door_open"] is not opened:
+                    event = garage_arrival(door, opened, timestamp)
+                    pending = (travel[1] if travel and travel[0] == event["action"]
+                               and timestamp <= travel[1]["expires"] else None)
+                    self._set_garage_source(event, pending)
+                    await self._record_door_event(event)
+                    return
+            elif position in ("unknown", "conflict"):
+                self._garage_app_travel.pop(door.id, None)
+                self._pending_attributions.pop((door.id, "lock"), None)
+                self._pending_attributions.pop((door.id, "unlock"), None)
+            if self.cfg.live_enabled:
                 await self._sync_existing_garage_activities(door, position, timestamp)
         except Exception:
             _LOGGER.exception("could not update the garage position")
 
-    async def _record_door_event(self, mapped: dict[str, Any], *, broadcast: bool = True) -> None:
+    @staticmethod
+    def _set_garage_source(event: dict[str, Any], pending: dict[str, Any] | None) -> None:
+        if pending is None:
+            event.update(source="garage_local", method="Fysisk knapp (antagen)")
+        else:
+            event.update(person=pending["person"], source="app", method=pending["method"])
+
+    async def _record_door_event(self, mapped: dict[str, Any], *, arrival: bool = True) -> None:
         self._attribute(mapped)
         self._classify_auto_relock(mapped)
         self._track_unlock(mapped)
@@ -873,10 +909,11 @@ class State:
         if mapped.get("person"):
             self.mqtt.refresh(mapped["person"])
         door = self.cfg.door(mapped["door"])
-        if broadcast and not (door and door.is_garage):
+        if not (door and door.is_garage):
             await self.broadcast(mapped)
-        await self.notify(mapped, previous=previous)
-        await self.update_live_activity(mapped)
+        if arrival:
+            await self.notify(mapped, previous=previous)
+            await self.update_live_activity(mapped)
 
     # -- attribution ----------------------------------------------------------
     def note_app_action(self, door_id: str, action: str, device: dict[str, Any],
@@ -892,11 +929,13 @@ class State:
         """
         door = self.cfg.door(door_id)
         ttl = _GARAGE_ATTRIBUTION_TTL if door is not None and door.is_garage else _ATTRIBUTION_TTL
+        now = time.time()
         self._pending_attributions[(door_id, action)] = {
             "person": device.get("person") or None,
             "device": device.get("name"),
             "method": method,
-            "expires": time.time() + ttl,
+            "requested": now,
+            "expires": now + ttl,
         }
 
     def _attribute(self, ev: dict[str, Any]) -> None:
@@ -909,6 +948,9 @@ class State:
             return
         pending = self._pending_attributions.pop((ev["door"], ev["action"]), None)
         if pending is None or pending["expires"] < time.time():
+            door = self.cfg.door(ev["door"])
+            if door and door.is_garage:
+                self._set_garage_source(ev, None)
             return
         if pending["person"]:
             ev["person"] = pending["person"]
@@ -970,7 +1012,8 @@ class State:
             "aps": {
                 "alert": {
                     "title": door.name,
-                    "subtitle": f"{person} · {ev.get('method') or 'Okänt'}",
+                    "subtitle": (ev["method"] if ev.get("source") == "garage_local"
+                                 else f"{person} · {ev.get('method') or 'Okänt'}"),
                     "body": f"{verb} {when}",
                 },
                 "sound": "default",
@@ -1986,6 +2029,11 @@ class State:
             if not _schedule_ok(device, time.time()):
                 raise HTTPException(403, "outside the guest's hours")
 
+        if door.closed_contact and door.open_contact:
+            # Stopp eller en ny puls bryter sambandet med en tidigare körning.
+            self._garage_app_travel.pop(door.id, None)
+            self._pending_attributions.pop((door.id, "lock"), None)
+            self._pending_attributions.pop((door.id, "unlock"), None)
         if device is not None and event_action is not None:
             # The end-of-travel event lands a moment later; credit it to whoever
             # pressed, exactly like an app-initiated lock.
@@ -2038,7 +2086,7 @@ class State:
                 "garage_position": contact_position,
                 "garage_contact_control": door.has_contact_control,
                 "garage_can_stop": bool(door.stop_button),
-                "last_event": self.store.last_event(door.id),
+                "last_event": self.describe_event(self.store.last_event(door.id)),
             }
         locked = None
         state = await self.ha.entity_state(door.lock_entity)
@@ -2056,6 +2104,13 @@ class State:
             "locked": locked, "open": opened,
             "last_event": self.store.last_event(door.id),
         }
+
+    def describe_event(self, event: dict[str, Any] | None) -> dict[str, Any] | None:
+        if event is not None:
+            door = self.cfg.door(event["door"])
+            if door and door.is_garage:
+                return {**event, "kind": "garage", "door_name": door.name}
+        return event
 
     # -- slots: the lock's code table ----------------------------------------
     async def slots_snapshot(self, door_id: str) -> dict[str, Any]:
@@ -2759,10 +2814,11 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             return {"events": []}
         excluded = tuple(d.id for d in cfg.doors
                          if d.is_garage and not state.can_access_door(device, d))
-        return {"events": state.store.events(
+        rows = state.store.events(
             since=since, before=before, door=door, person=person, limit=limit,
             exclude_doors=excluded,
-        )}
+        )
+        return {"events": [state.describe_event(row) for row in rows]}
 
     @api.get("/state")
     async def door_states(device: dict = Depends(require_device)) -> dict[str, Any]:

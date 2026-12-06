@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime, timezone
 
 import pytest
 
 from app.apns import PushResult
 from app.config import Config, Door
-from app.events import from_ha
+from app.events import from_ha, garage_arrival
 from app.main import State
 
 from .test_main import FakeApns
@@ -210,6 +211,82 @@ def test_wireless_arrival_notifies_only_at_the_confirmed_end(garage_cfg, monkeyp
     ha.states[CLOSED_CONTACT] = "off"  # Båda givarna aktiva: ingen ny ändlägesnotis.
     asyncio.run(report_open())
     assert len(state.apns.sent) == 2
+
+
+def test_wireless_contacts_journal_anonymous_travel_and_return_to_same_end(garage_cfg, monkeypatch):
+    door = garage_cfg.doors[0]
+    door.closed_contact = CLOSED_CONTACT
+    door.open_contact = OPEN_CONTACT
+    monkeypatch.setattr("app.main._GARAGE_END_SETTLE", 0)
+    ha = FakeHa({CLOSED_CONTACT: "off", OPEN_CONTACT: "on"})
+    state = make_state(garage_cfg, ha)
+    monkeypatch.setattr(state.mqtt, "publish_state", lambda: None)
+    state.store.add_device("family", "Family phone", "owner")
+    state.store.set_apns("family", "push-token", "Family", {})
+    start = time.time()
+    state.store.add_event(garage_arrival(door, False, start - 1))
+
+    async def report(entity, old, new, at):
+        ha.states[entity] = new
+        await state.on_ha_event({
+            "event_type": "state_changed", "time_fired_ts": at,
+            "data": {"entity_id": entity, "old_state": {"state": old}, "new_state": {"state": new}},
+        })
+        await state._garage_arrivals[door.id]
+
+    async def trip():
+        # A contact reconnecting at the closed end is not a departure.
+        await report(CLOSED_CONTACT, "unavailable", "off", start)
+        await report(CLOSED_CONTACT, "off", "on", start + 1)
+        await report(CLOSED_CONTACT, "off", "on", start + 2)  # repeated edge
+        assert state.apns.sent == []
+        await report(CLOSED_CONTACT, "on", "off", start + 3)  # partial opening followed by closing
+        await report(CLOSED_CONTACT, "off", "on", start + 4)
+        await report(OPEN_CONTACT, "on", "off", start + 5)
+        await report(OPEN_CONTACT, "off", "on", start + 6)
+        await report(CLOSED_CONTACT, "on", "off", start + 7)
+
+    asyncio.run(trip())
+    events = state.store.events()[1:]
+    assert [event["action"] for event in events] == [
+        "garage_opening", "lock", "garage_opening", "unlock", "garage_closing", "lock",
+    ]
+    assert all(event["person"] is None and event["source"] == "garage_local" for event in events)
+    assert [push["payload"]["aps"]["alert"]["subtitle"] for push in state.apns.sent] == [
+        "Fysisk knapp (antagen)",
+    ] * 3
+
+
+@pytest.mark.parametrize("app_age,expected_source", [(2, "app"), (15, "garage_local")])
+def test_only_a_recent_app_command_can_credit_wireless_travel(
+    garage_cfg, monkeypatch, app_age, expected_source,
+):
+    door = garage_cfg.doors[0]
+    door.closed_contact = CLOSED_CONTACT
+    door.open_contact = OPEN_CONTACT
+    monkeypatch.setattr("app.main._GARAGE_END_SETTLE", 0)
+    ha = FakeHa({CLOSED_CONTACT: "off", OPEN_CONTACT: "on"})
+    state = make_state(garage_cfg, ha)
+    monkeypatch.setattr(state.mqtt, "publish_state", lambda: None)
+    state.note_app_action(door.id, "unlock", {"person": "Kim"})
+    start = time.time() + app_age
+
+    async def trip():
+        for entity, old, new, at in (
+            (CLOSED_CONTACT, "off", "on", start), (OPEN_CONTACT, "on", "off", start + 18),
+        ):
+            ha.states[entity] = new
+            await state.on_ha_event({
+                "event_type": "state_changed", "time_fired_ts": at,
+                "data": {"entity_id": entity, "old_state": {"state": old}, "new_state": {"state": new}},
+            })
+            await state._garage_arrivals[door.id]
+
+    asyncio.run(trip())
+    events = state.store.events()
+    assert [event["action"] for event in events] == ["garage_opening", "unlock"]
+    assert {event["source"] for event in events} == {expected_source}
+    assert {event["person"] for event in events} == ({"Kim"} if expected_source == "app" else {None})
 
 
 def test_a_door_between_the_sensors_is_unknown_not_closed(garage_cfg):
