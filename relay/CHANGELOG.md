@@ -1,5 +1,13 @@
 # Ändringar
 
+## 0.10.46
+
+- Ägare får en garageavisering när en ändlägesgivare förblir otillgänglig,
+  när givarna motsäger varandra eller när en påbörjad körning inte når ett
+  bekräftat ändläge. Aviseringen öppnar portkortet. Ett fel aviseras en gång
+  och återställningen får ett eget tyst besked.
+- Kör vidare kräver ett bekräftat stillastående mellanläge även i reläet.
+
 ## 0.10.45
 
 - De trådlösa portgivarna journalför när porten börjar öppnas eller stängas

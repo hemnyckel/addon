@@ -128,6 +128,14 @@ appkommando får händelsen `source: "garage_local"` och inget personnamn.
 Kontakterna visar riktningen från ett ändläge; de kan inte skilja en fysisk
 knapp från en fjärrkontroll eller avgöra rörelser som sker helt mellan givarna.
 
+Från relä 0.10.46 kontrolleras kontaktparet var 15:e sekund. Ägaren får en
+notis om en eller båda givarna är otillgängliga i två minuter, om båda visar
+sitt ändläge i 30 sekunder eller om en påbörjad körning inte får ett ändläge
+inom 45 sekunder medan givarna är nåbara. Ett bekräftat appstopp avbryter
+körtidsbevakningen. Ett sammanhängande fel ger en notis och efter 30 sekunder
+med trovärdigt läge ett tyst återställningsbesked. En körning som redan larmat
+kräver ett bekräftat ändläge. En aktiv felavisering överlever omstart.
+
 A motorised garage door is not a lock: it is open, closed, or somewhere between
 the two, and it is driven by impulses rather than by a lock/unlock command. Such
 a door is configured with `kind: "garage"` instead of `lock_entity`, and the

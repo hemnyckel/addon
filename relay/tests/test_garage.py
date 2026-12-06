@@ -289,6 +289,124 @@ def test_only_a_recent_app_command_can_credit_wireless_travel(
     assert {event["person"] for event in events} == ({"Kim"} if expected_source == "app" else {None})
 
 
+def test_garage_fault_notifies_owners_once_and_recovers_after_restart(garage_cfg):
+    door = garage_cfg.doors[0]
+    door.closed_contact = CLOSED_CONTACT
+    door.open_contact = OPEN_CONTACT
+    ha = FakeHa({CLOSED_CONTACT: "unavailable", OPEN_CONTACT: "on"})
+    state = make_state(garage_cfg, ha)
+    for role in ("owner", "user"):
+        state.store.add_device(role, role, role)
+        state.store.set_apns(role, f"push-{role}", role, {})
+    state.store.set_garage_access("user", door.id, allowed=True)
+
+    for now in (1000, 1119):
+        asyncio.run(state._open_alert_tick(now))
+    assert state.apns.sent == []
+    asyncio.run(state._open_alert_tick(1120))
+    assert [push["token"] for push in state.apns.sent] == ["push-owner"]
+    fault = state.apns.sent[0]["payload"]
+    assert fault["aps"]["alert"]["subtitle"] == "Stängdgivaren svarar inte"
+    assert fault["aps"]["category"] == "GARAGE_EVENT"
+    assert fault["door"] == door.id
+
+    restarted = make_state(garage_cfg, ha)
+    ha.states[OPEN_CONTACT] = "unavailable"
+    for now in (1130, 1400):
+        asyncio.run(restarted._open_alert_tick(now))
+    assert restarted.apns.sent == []
+
+    ha.states.update({CLOSED_CONTACT: "off", OPEN_CONTACT: "on"})
+    for now in (1410, 1439, 1440, 1500):
+        asyncio.run(restarted._open_alert_tick(now))
+    assert [push["token"] for push in restarted.apns.sent] == ["push-owner"]
+    recovery = restarted.apns.sent[0]["payload"]["aps"]
+    assert recovery["alert"]["subtitle"] == "Portläget kan läsas igen"
+    assert recovery["interruption-level"] == "passive"
+    assert "sound" not in recovery
+
+
+def test_garage_conflict_is_debounced(garage_cfg):
+    door = garage_cfg.doors[0]
+    door.closed_contact = CLOSED_CONTACT
+    door.open_contact = OPEN_CONTACT
+    ha = FakeHa({CLOSED_CONTACT: "off", OPEN_CONTACT: "off"})
+    state = make_state(garage_cfg, ha)
+    state.store.add_device("owner", "Owner", "owner")
+    state.store.set_apns("owner", "push-owner", "Owner", {})
+    asyncio.run(state._open_alert_tick(1000))
+    ha.states[OPEN_CONTACT] = "on"
+    asyncio.run(state._open_alert_tick(1015))
+    ha.states[OPEN_CONTACT] = "off"
+    asyncio.run(state._open_alert_tick(1030))
+    asyncio.run(state._open_alert_tick(1059))
+    assert state.apns.sent == []
+    asyncio.run(state._open_alert_tick(1060))
+    assert state.apns.sent[0]["payload"]["aps"]["alert"]["subtitle"] == "Givarna motsäger varandra"
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_garage_travel_alert_detects_a_contact_stuck_at_the_origin(
+    garage_cfg, monkeypatch, stop,
+):
+    door = garage_cfg.doors[0]
+    door.closed_contact = CLOSED_CONTACT
+    door.open_contact = OPEN_CONTACT
+    door.closed_sensor = door.open_sensor = None
+    door.contact_control = True
+    monkeypatch.setattr("app.main._GARAGE_CONFIRM_DELAY", 0)
+    monkeypatch.setattr("app.main.time.time", lambda: 1000)
+    ha = FakeHa({CLOSED_CONTACT: "off", OPEN_CONTACT: "on", MOVING_SENSOR: "off"},
+                on_press=lambda fake, button: fake.states.update(
+                    {MOVING_SENSOR: "off" if button == STOP_BUTTON else "on"}))
+    state = make_state(garage_cfg, ha)
+    state.store.add_device("owner", "Owner", "owner")
+    state.store.set_apns("owner", "push-owner", "Owner", {})
+
+    assert asyncio.run(state.do_action(door.id, "open")) == {"ok": True, "confirmed": False}
+    if stop:
+        ha.states[CLOSED_CONTACT] = "on"
+        assert asyncio.run(state.do_action(door.id, "stop")) == {"ok": True, "confirmed": True}
+    asyncio.run(state._open_alert_tick(1044))
+    assert state.apns.sent == []
+    asyncio.run(state._open_alert_tick(1045))
+    if stop:
+        assert state.apns.sent == []
+        return
+    assert state.apns.sent[0]["payload"]["aps"]["alert"]["subtitle"] == "Porten nådde inget bekräftat ändläge"
+    assert asyncio.run(state.door_state(door))["garage_position"] == "unknown"
+    ha.states[MOVING_SENSOR] = "off"
+    assert asyncio.run(state.do_action(door.id, "open"))["ok"] is False
+    restarted = make_state(garage_cfg, ha)
+    for now in (1060, 1150):
+        asyncio.run(restarted._open_alert_tick(now))
+    assert restarted.apns.sent == []
+
+
+@pytest.mark.parametrize(("closed", "opened", "moving", "allowed"), [
+    ("on", "on", "off", True),
+    ("off", "on", "off", False),
+    ("on", "off", "off", False),
+    ("off", "off", "off", False),
+    ("unavailable", "on", "off", False),
+    ("on", "on", "unavailable", False),
+    ("on", "on", "on", False),
+])
+def test_directed_pulse_requires_a_confirmed_idle_between_position(
+    garage_cfg, monkeypatch, closed, opened, moving, allowed,
+):
+    door = garage_cfg.doors[0]
+    door.closed_contact = CLOSED_CONTACT
+    door.open_contact = OPEN_CONTACT
+    door.contact_control = True
+    monkeypatch.setattr("app.main._GARAGE_CONFIRM_DELAY", 0)
+    ha = FakeHa({CLOSED_CONTACT: closed, OPEN_CONTACT: opened, MOVING_SENSOR: moving},
+                on_press=lambda fake, _: fake.states.update({MOVING_SENSOR: "on"}))
+    state = make_state(garage_cfg, ha)
+    assert asyncio.run(state.do_action(door.id, "pulse"))["ok"] is allowed
+    assert ha.calls == ([("button", "press", {"entity_id": PULSE_BUTTON})] if allowed else [])
+
+
 def test_a_door_between_the_sensors_is_unknown_not_closed(garage_cfg):
     ha = FakeHa({CLOSED_SENSOR: "off", OPEN_SENSOR: "off", MOVING_SENSOR: "on"})
     state = make_state(garage_cfg, ha)

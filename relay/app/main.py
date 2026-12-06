@@ -77,6 +77,19 @@ _GARAGE_CONFIRM_DELAY = 1.6
 _GARAGE_END_SETTLE = 1.5
 # Hur ofta påminnelsen tittar på portarna (sekunder).
 _OPEN_ALERT_INTERVAL = 15
+_GARAGE_FAULT_DELAY = 120
+_GARAGE_CONFLICT_DELAY = 30
+_GARAGE_TRAVEL_LIMIT = 45
+_GARAGE_RECOVERY_DELAY = 30
+_GARAGE_FAULT_TEXT = {
+    "closed_contact": ("Stängdgivaren svarar inte", "Kontrollera batteriet och anslutningen."),
+    "open_contact": ("Öppengivaren svarar inte", "Kontrollera batteriet och anslutningen."),
+    "both_contacts": ("Ingen ändlägesgivare svarar", "Kontrollera givarnas anslutning och batterier."),
+    "conflict": ("Givarna motsäger varandra", "Båda känner av sin magnet. Kontrollera givarna vid porten."),
+    "travel": ("Porten nådde inget bekräftat ändläge",
+               "Titta på porten i appen. Den kan ha stannat mellan lägena."),
+    "restored": ("Portläget kan läsas igen", "Givarna ger åter ett tillförlitligt läge."),
+}
 _GUEST_REVOKE_INTERVAL = 60
 # A lock with no attribution that follows an unlock within this window is the
 # lock's own auto-relock (the lock reports it as "unattributed", like any other).
@@ -607,6 +620,8 @@ class State:
         self._garage_quiet_since: dict[str, float | None] = {}
         self._garage_arrivals: dict[str, asyncio.Task[None]] = {}
         self._garage_app_travel: dict[str, tuple[str, dict[str, Any]]] = {}
+        self._garage_trips: dict[str, tuple[float, str | None]] = {}
+        self._garage_fault_since: dict[str, tuple[str, float]] = {}
         self._garage_commands = {door.id: asyncio.Lock() for door in cfg.doors if door.is_garage}
         # Pairing attempts per client, to bound brute force.
         self._pair_attempts: dict[str, list[float]] = {}
@@ -860,6 +875,8 @@ class State:
             return
         try:
             if position == "between" and departure:
+                started, _ = self._garage_trips.get(door.id, (timestamp, None))
+                self._garage_trips[door.id] = (started, None)
                 opening = departure == "closed"
                 event = garage_departure(door, opening, timestamp)
                 if previous is None or previous["action"] != event["action"]:
@@ -874,6 +891,10 @@ class State:
                     self._set_garage_source(event, pending)
                     await self._record_door_event(event, arrival=False)
             elif position == arrival:
+                self._garage_trips.pop(door.id, None)
+                key = f"garage_fault:{door.id}"
+                if (self.store.setting(key) or "").startswith("travel:"):
+                    self.store.set_setting(key, "travel")
                 travel = self._garage_app_travel.pop(door.id, None)
                 opened = position == "open"
                 if previous is None or previous["door_open"] is not opened:
@@ -1496,10 +1517,17 @@ class State:
             if not door.is_garage:
                 continue
             await self.end_revoked_garage_activities(door)
+            if door.closed_contact and door.open_contact:
+                contacts = await self._garage_contacts(door)
+                position = self._contact_position(*contacts)
+                await self._garage_fault_tick(door, contacts, position, moment)
+                if self._garage_origin_unverified(door, position):
+                    position = "unknown"
+            else:
+                position = await self._garage_contact_position(door)
             minutes = self._open_alert_minutes(door)
             if minutes <= 0:
                 continue
-            position = await self._garage_contact_position(door)
             if position is None:
                 state = await self._garage_state(door)
                 position = {True: "open", False: "closed"}.get(state["open"], "unknown")
@@ -1516,6 +1544,93 @@ class State:
             if quiet_since is not None and moment - quiet_since >= minutes * 60:
                 self._open_alerted.add(door.id)
                 await self.send_open_alert(door, int((moment - since) // 60))
+
+    async def _garage_fault_tick(self, door: Door, contacts: tuple[bool | None, bool | None],
+                                 position: str, now: float) -> None:
+        key = f"garage_fault:{door.id}"
+        active, _, unverified_origin = (self.store.setting(key) or "").partition(":")
+        trip = self._garage_trips.get(door.id)
+        trusted_end = (position in ("closed", "open") and position != unverified_origin
+                       and (trip is None or trip[1] != position))
+        if trusted_end:
+            self._garage_trips.pop(door.id, None)
+            trip = None
+        elif trip is not None and position == "between":
+            self._garage_trips[door.id] = (trip[0], None)
+
+        if position == "unknown":
+            closed, opened = contacts
+            reason = ("both_contacts" if closed is None and opened is None
+                      else "closed_contact" if closed is None else "open_contact")
+            delay = _GARAGE_FAULT_DELAY
+        elif position == "conflict":
+            reason, delay = "conflict", _GARAGE_CONFLICT_DELAY
+        elif trip is not None and now - trip[0] >= _GARAGE_TRAVEL_LIMIT:
+            reason, delay = "travel", 0
+        elif trip is not None or (active == "travel" and not trusted_end):
+            self._garage_fault_since.pop(door.id, None)
+            return
+        else:
+            reason, delay = "restored", _GARAGE_RECOVERY_DELAY
+
+        timing_key = "contacts" if position == "unknown" else reason
+        previous = self._garage_fault_since.get(door.id)
+        if previous is None or previous[0] != timing_key:
+            previous = (timing_key, now)
+            self._garage_fault_since[door.id] = previous
+        if now - previous[1] < delay:
+            return
+        if reason == "restored":
+            if not active:
+                return
+            self.store.set_setting(key, "")
+        elif active:
+            # Samma sammanhängande fel kan byta orsak. Uteblivet ändläge
+            # kräver ett bekräftat ändläge innan återställningsbeskedet.
+            if reason == "travel" and active != reason:
+                self.store.set_setting(key, f"travel:{trip[1] or ''}")
+            return
+        else:
+            self.store.set_setting(key, f"travel:{trip[1] or ''}" if reason == "travel" else reason)
+        await self.send_garage_fault(door, reason)
+
+    def _garage_origin_unverified(self, door: Door, position: str | None) -> bool:
+        _, _, origin = (self.store.setting(f"garage_fault:{door.id}") or "").partition(":")
+        return bool(origin and position == origin)
+
+    async def send_garage_fault(self, door: Door, reason: str) -> None:
+        subtitle, body = _GARAGE_FAULT_TEXT[reason]
+        recovered = reason == "restored"
+        aps = {
+            "alert": {"title": door.name, "subtitle": subtitle, "body": body},
+            "category": "GARAGE_EVENT",
+            "interruption-level": "passive" if recovered else "time-sensitive",
+            "thread-id": f"door-{door.id}-fault",
+        }
+        if not recovered:
+            aps["sound"] = "default"
+        payload = {"aps": aps, "door": door.id}
+        if not recovered and door.snapshot_entity:
+            payload.update(snapshot=f"/api/snapshot/{door.id}")
+            aps["mutable-content"] = 1
+        expiration = int(time.time()) + _ALERT_TTL
+
+        async def deliver(device: Any) -> None:
+            async with self._send_sem:
+                current = self.store.device(device["id"])
+                if (current is None or current["role"] != "owner" or not current["apns_token"]
+                        or _prefs(current["prefs"]).get("enabled") is False):
+                    return
+                result = await self.apns.send(
+                    current["apns_token"], payload,
+                    env=normalize_env(current["apns_env"] or self.cfg.apns_env),
+                    expiration=expiration, collapse_id=f"door-{door.id}-fault"[:64],
+                )
+            if result.invalidate_token:
+                self.store.disable_apns(device["id"])
+
+        await asyncio.gather(*(deliver(device) for device in self.store.devices()
+                               if device["role"] == "owner" and device["apns_token"]))
 
     async def _garage_silence_since(self, door: Door, now: float, opened: float) -> float | None:
         sensors = [entity.strip() for entity in (door.open_alert_motion or "").split(",")
@@ -1957,23 +2072,35 @@ class State:
             return None
         if not door.closed_contact or not door.open_contact or door.closed_contact == door.open_contact:
             return "unknown"
+        if not settled:
+            return self._contact_position(*await self._garage_contacts(door))
         try:
-            if settled:
-                details = await asyncio.gather(
-                    self.ha.entity_details(door.closed_contact), self.ha.entity_details(door.open_contact)
-                )
-                now = time.time()
-                if any(not item or item.get("state") not in ("on", "off")
-                       or now - _to_epoch(item.get("last_changed"), now) < _GARAGE_END_SETTLE
-                       for item in details):
-                    return "unknown"
-                closed_end_open, open_end_open = (item["state"] == "on" for item in details)
-            else:
-                closed_end_open, open_end_open = await asyncio.gather(
-                    self._entity_on(door.closed_contact), self._entity_on(door.open_contact),
-                )
+            details = await asyncio.gather(
+                self.ha.entity_details(door.closed_contact), self.ha.entity_details(door.open_contact)
+            )
         except HTTPError:
             return "unknown"
+        now = time.time()
+        if any(not item or item.get("state") not in ("on", "off")
+               or now - _to_epoch(item.get("last_changed"), now) < _GARAGE_END_SETTLE
+               for item in details):
+            return "unknown"
+        return self._contact_position(*(item["state"] == "on" for item in details))
+
+    async def _garage_contacts(self, door: Door) -> tuple[bool | None, bool | None]:
+        async def read(entity: str | None) -> bool | None:
+            try:
+                return await self._entity_on(entity)
+            except HTTPError:
+                return None
+
+        if door.closed_contact == door.open_contact:
+            return None, None
+        closed, opened = await asyncio.gather(read(door.closed_contact), read(door.open_contact))
+        return closed, opened
+
+    @staticmethod
+    def _contact_position(closed_end_open: bool | None, open_end_open: bool | None) -> str:
         if closed_end_open is None or open_end_open is None:
             return "unknown"
         if not closed_end_open and not open_end_open:
@@ -2006,11 +2133,15 @@ class State:
         if use_contacts:
             expected = "closed" if action == "open" else "open"
             position = await self._garage_contact_position(door, settled=True)
-            if before["moving"] is not False or position != expected:
+            if (before["moving"] is not False or position != expected
+                    or self._garage_origin_unverified(door, position)):
                 return {"ok": False, "confirmed": False, "detail": "end position not confirmed"}
         if door.has_contact_control and action == "stop":
             if before["moving"] is not True or await self._garage_contact_position(door) != "between":
                 return {"ok": False, "confirmed": False, "detail": "not moving"}
+        if door.has_contact_control and action == "pulse":
+            if before["moving"] is not False or await self._garage_contact_position(door, settled=True) != "between":
+                return {"ok": False, "confirmed": False, "detail": "end position not confirmed"}
         if action == "open" and before["open"] is True:
             return {"ok": False, "confirmed": False, "detail": "already open"}
         if action == "close" and before["open"] is False:
@@ -2069,12 +2200,20 @@ class State:
             confirmed = after["open"] is not False
         else:
             confirmed = after["open"] is not True
+        if door.closed_contact and door.open_contact:
+            if action == "stop" and confirmed is True:
+                self._garage_trips.pop(door.id, None)
+            elif action != "stop" and after["moving"] is True:
+                origin = expected if use_contacts else None
+                self._garage_trips.setdefault(door.id, (time.time(), origin))
         return {"ok": True, "confirmed": confirmed}
 
     async def door_state(self, door: Door) -> dict[str, Any]:
         if door.is_garage:
             garage = await self._garage_state(door)
             contact_position = await self._garage_contact_position(door)
+            if self._garage_origin_unverified(door, contact_position):
+                contact_position = "unknown"
             return {
                 "id": door.id, "name": door.name, "kind": "garage",
                 "locked": None,
