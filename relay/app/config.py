@@ -90,10 +90,6 @@ class Config:
     # Optional per-person override: {"Claes": ["sensor.claes_iphone_ssid", ...]}.
     # Without it the relay matches a person to the entities named after them.
     wifi_people: dict[str, list[str]] = field(default_factory=dict)
-    # Frigate keeps cameras running all day; its go2rtc can serve a live
-    # stream without the seconds Home Assistant needs to start one. Empty
-    # means "look at the usual add-on names"; a full URL wins over both.
-    frigate_url: str = ""
     data_dir: str = "/data"
     port: int = 8099
     doors: list[Door] = field(default_factory=list)
@@ -239,7 +235,6 @@ def load_config() -> Config:
     return Config(
         ha_url=ha_url,
         ha_token=ha_token,
-        frigate_url=pick("HEMNYCKEL_FRIGATE_URL", "frigate_url").rstrip("/"),
         apns_key_path=pick("HEMNYCKEL_APNS_KEY", "apns_key"),
         apns_key_id=pick("HEMNYCKEL_APNS_KEY_ID", "apns_key_id"),
         apns_team_id=pick("HEMNYCKEL_APNS_TEAM_ID", "apns_team_id"),

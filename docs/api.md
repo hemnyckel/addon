@@ -203,44 +203,6 @@ A guest may only fetch snapshots for their own doors. Set `snapshot_entity` on
 the door (a `camera.*` entity) to enable it; without one the reminder is sent
 without a `snapshot` key.
 
-### Is there a Frigate we could stream from?
-
-Frigate keeps its cameras running all day, so its go2rtc can answer with a live
-playlist at once — Home Assistant instead spends seconds starting a stream of
-its own and drops it when nobody watches. Frigate's ports are usually not
-published on the host, so only the add-on network can reach it. The relay
-therefore probes the likely addresses and reports what answered:
-
-```
-GET /camera/<door>/probe?token=<device_token>
-  -> 200 { "door": "garage", "names": ["garageport", "garage"], "tried": [...] }
-```
-
-`tried` lists every URL, its status, any stream names go2rtc reported, and the
-first lines of a playlist when one answered. Set `frigate_url` (or
-`HEMNYCKEL_FRIGATE_URL`) to point at a specific address; otherwise the usual
-add-on names are tried on go2rtc's port 1984 and Frigate's 5000.
-
-### The camera starts streaming
-
-Frigate keeps its cameras running all day, so when a go2rtc answers in the
-add-on network the relay takes the picture from there — the stream is already
-live, and the app sees it at once instead of waiting for Home Assistant to
-start one of its own:
-
-```
-GET /camera/<door>/stream?token=<device_token>
-  -> 200 { "path": "/api/camera/garage/f/garageport/stream.m3u8",
-           "source": "frigate" }
-  -> 200 { "path": "/api/camera/garage/hls/<ha-token>/master_playlist.m3u8",
-           "source": "homeassistant" }
-```
-
-go2rtc's paths are mirrored under the door (`/f/<stream>/…`), so the relative
-URIs and the `id` query inside its playlists keep working; each URI gets the
-device token on the way through, as with the Home Assistant proxy below. A
-house without Frigate costs one short search, remembered for five minutes.
-
 ### The camera, live
 
 The garage sheet can show the camera as a stream instead of a still. Home
@@ -249,7 +211,8 @@ the app a path that AVPlayer can play:
 
 ```
 GET /camera/<door>/stream?token=<device_token>
-  -> 200 { "path": "/api/camera/garage/hls/<ha-token>/master_playlist.m3u8" }
+  -> 200 { "path": "/api/camera/garage/hls/<ha-token>/master_playlist.m3u8",
+           "source": "homeassistant" }
   -> 404 no camera for this door
   -> 502 the camera has no stream
 
@@ -267,8 +230,8 @@ player on its last frame. Guests may only stream their own doors. The still
 
 Starting a stream in Home Assistant takes several seconds, and the sheet is
 opened twice in a row — look, press, look again. So after the last request the
-relay keeps the session alive for 30 s (`WARM_SECONDS` in `app/warm.py`) by
-polling the variant playlist and the newest part every 2 s. The playlist alone
+relay keeps the session alive for five minutes (`WARM_SECONDS` in `app/warm.py`)
+by polling the variant playlist and the newest part every half second. The playlist alone
 is not enough: Home Assistant stops producing when nobody asks for the pictures
 and drops the session within about twenty seconds. Measured against a live
 camera: a cold open took 8.7 s, a re-open after 45 s or 75 s took 0.3–0.9 s and

@@ -1,5 +1,5 @@
 name: "Hemnyckel"
-version: "0.10.39"
+version: "0.10.40"
 slug: "hemnyckel"
 description: "Hemnyckel-reläet: lokala låshändelser till Apple-notiser, och appens åtgärder tillbaka till Home Assistant."
 url: "https://github.com/hemnyckel/addon"
@@ -33,9 +33,6 @@ map:
 options:
   ha_url: ""
   ha_token: ""
-  # Frigate håller kamerorna igång dygnet runt och kan därför ge en levande
-  # ström direkt. Tomt = leta efter Frigates add-on-namn; en full URL vinner.
-  frigate_url: ""
   apns_key: ""
   apns_key_id: ""
   apns_team_id: ""

@@ -1,5 +1,15 @@
 # Ändringar
 
+## 0.10.40
+
+- **Frigate-vägen är borttagen.** Den gav en snabbare start (0,13 s mot 8,7 s)
+  men gick inte att spela: go2rtc levererar bara fMP4, och AVPlayer visar en
+  bildruta och lämnar sedan bilden stående. Att ha kvar en väg som ser ut att
+  fungera men inte gör det är värre än att inte ha den. Koden finns i
+  historiken (0.10.34–0.10.39) om den blir aktuell igen.
+- Sonden `GET /camera/<dörr>/probe` och `camera_sources` i `/health` försvinner
+  med den — de fanns bara för att utreda Frigate.
+
 ## 0.10.39
 
 - **Strömmen hålls varm i fem minuter i stället för trettio sekunder.** En port
