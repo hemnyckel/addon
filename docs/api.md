@@ -353,7 +353,8 @@ POST /invites                    # owner only
                               "slot": 6, "code": "4821", "until": null } ] }
 
 DELETE /devices/<id>             # owner only
-  -> 200 { "ok": true }          # also revokes the lock codes it created
+  -> 200 { "ok": true }
+  -> 200 { "ok": true, "pending_doors": ["front"] } # device blocked; lock not yet confirmed
   -> 409 you cannot remove your own device, or the last owner
 ```
 
@@ -370,10 +371,13 @@ cannot be reached gets no code without failing the invitation.
 
 `guest_codes` carries the created code(s) **once**, each with the door they
 belong to — all carrying the same digits. The relay never logs or stores a code
-— only the slot numbers, so the codes can be revoked later. Revoking the guest
-device, or refusing an expired guest, revokes those lock codes best-effort; a
-door that is unreachable never fails the revocation. A guest who *does* install
-the app redeems `code` (and scans its QR) exactly as before.
+— only the slot numbers, so the codes can be revoked later. Revoking the last
+guest device blocks the device immediately. Clearing its lock codes is tracked
+separately: the relay reports unconfirmed doors in `pending_doors` and retries
+from its database, including after a restart. The integration checks the guest
+before clearing a saved slot, so a newer guest at that slot is left alone. An
+expired guest's codes are tracked the same way when its request is refused.
+Update the integration before the relay to enable guarded revocations.
 
 A guest device:
 

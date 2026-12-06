@@ -154,6 +154,13 @@ class Store:
                 used_by TEXT,
                 slots TEXT
             );
+            CREATE TABLE IF NOT EXISTS guest_revocations (
+                person TEXT NOT NULL,
+                door TEXT NOT NULL,
+                slot INTEGER NOT NULL,
+                requested REAL NOT NULL,
+                PRIMARY KEY (person, door, slot)
+            );
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -776,6 +783,34 @@ class Store:
         if moved:
             all_slots[new] = moved
             self._save_guest_slots(all_slots)
+
+    def queue_guest_revocations(
+        self, person: str, slots: set[tuple[str, int]], requested: float,
+    ) -> None:
+        """Spara återkallelsen innan vi släpper kopplingen till telefonen."""
+        self._db.executemany(
+            "INSERT INTO guest_revocations (person, door, slot, requested) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(person, door, slot) DO UPDATE SET requested = excluded.requested",
+            ((person, door, slot, requested) for door, slot in sorted(slots)),
+        )
+        self._db.commit()
+
+    def guest_revocations(self, person: str | None = None) -> list[sqlite3.Row]:
+        if person is not None:
+            return self._db.execute(
+                "SELECT * FROM guest_revocations WHERE person = ? ORDER BY door, slot", (person,)
+            ).fetchall()
+        return self._db.execute(
+            "SELECT * FROM guest_revocations ORDER BY requested, door, slot"
+        ).fetchall()
+
+    def finish_guest_revocation(self, row: sqlite3.Row) -> None:
+        self._db.execute(
+            "DELETE FROM guest_revocations WHERE person = ? AND door = ? AND slot = ?"
+            " AND requested = ?",
+            (row["person"], row["door"], row["slot"], row["requested"]),
+        )
+        self._db.commit()
 
     def set_guest_fields_for_person(
         self, person: str, doors: list[str], days: list[int],

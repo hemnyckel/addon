@@ -1,5 +1,13 @@
 # Ändringar
 
+## 0.10.41
+
+- När den sista telefonen tas bort spärras den direkt. Låskoder som inte
+  kunnat tas bort ligger kvar i en kö och försöks igen, även efter omstart.
+  Appen får veta vilka dörrar som väntar på besked.
+- Uppdatera Hemnyckel-integrationen till minst 2.5.1 först, så att en fördröjd
+  återkallelse inte kan radera en ny gästs kod på samma plats.
+
 ## 0.10.40
 
 - **Frigate-vägen är borttagen.** Den gav en snabbare start (0,13 s mot 8,7 s)

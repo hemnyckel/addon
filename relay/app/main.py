@@ -12,6 +12,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from sqlite3 import Row
 from typing import Any
 
 from fastapi import (
@@ -25,6 +26,7 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
+from httpx import HTTPError
 
 from . import __version__, avatar, energy, live, proximity, waste
 from .apns import ApnsClient
@@ -71,6 +73,7 @@ _GARAGE_ACTIONS = {
 _GARAGE_CONFIRM_DELAY = 1.6
 # Hur ofta påminnelsen tittar på portarna (sekunder).
 _OPEN_ALERT_INTERVAL = 60
+_GUEST_REVOKE_INTERVAL = 60
 # A lock with no attribution that follows an unlock within this window is the
 # lock's own auto-relock (the lock reports it as "unattributed", like any other).
 _AUTO_RELOCK_WINDOW = 30
@@ -586,6 +589,7 @@ class State:
         self.new_pair_code()
         self.sockets: set[WebSocket] = set()
         self._send_sem = asyncio.Semaphore(_MAX_CONCURRENT_PUSHES)
+        self._guest_revocation_lock = asyncio.Lock()
         # Pending "end" tasks, keyed by (device, door), for the linger window.
         self._live_end_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
         # Recent app-initiated actions, keyed by (door, action), so the lock's
@@ -1964,49 +1968,77 @@ class State:
             return None
         return {"slot": int(slot), "code": created, "until": (row or {}).get("until")}
 
-    async def revoke_invite_codes(self, device_id: str) -> None:
-        """Remove the lock codes a guest holds, best-effort.
-
-        Called when a guest device is revoked and when an expired guest is
-        refused. A guest is a *person*: once they have been edited, their codes
-        live in the person-level registry rather than one invitation, so a
-        person with another device still in place keeps the shared codes and the
-        registry is only cleared when their last device goes. Before any edit,
-        the invitation's own slots are used exactly as before. The stored slots
-        are cleared after the attempt, so a refusal revokes once and is not
-        retried; a door that is unreachable never fails the revocation.
-        """
+    def queue_invite_revocations(self, device_id: str) -> str | None:
+        """Spara de återkallelser som ska överleva att enheten tas bort."""
         device = self.store.device(device_id)
-        person = str(device["person"]) if device is not None and device["person"] else None
+        if device is None:
+            return None
         invite = self.store.invite_for_device(device_id)
-        registry = self.store.guest_slots(person) if person else {}
-        if registry:
-            if invite is not None:
-                self.store.clear_invite_slots(str(invite["code"]))
-            if person and self.store.other_device_count(person, device_id) > 0:
-                return  # another of this person's devices still uses the codes
-            if person:
-                self.store.set_guest_slots(person, {})
-            slots = registry
-        else:
-            if invite is None:
-                return
-            slots = _json_map(invite["slots"])
-            if not slots:
-                return
+        person = str(device["person"] or (invite["name"] if invite else "") or "")
+        if not person:
+            return None
+        if any(other["id"] != device_id and other["person"] == person
+               and not _guest_expired(dict(other)) for other in self.store.devices()):
+            return None  # Personens andra enhet behöver fortfarande koderna.
+        registry = self.store.guest_slots(person)
+        invites = self.store.invites_for_person(person)
+        # Registret vinner för en dörr som har redigerats eller bytt plats.
+        # Äldre gäster kan ha sina kopplingar enbart i en inbjudan.
+        slots = set(registry.items())
+        for issued in invites:
+            slots.update((door, slot) for door, slot in _json_map(issued["slots"]).items()
+                         if door not in registry)
+        if not slots:
+            return None
+        self.store.queue_guest_revocations(person, slots, time.time())
+        self.store.set_guest_slots(person, {})
+        for invite in invites:
             self.store.clear_invite_slots(str(invite["code"]))
-        for door_id, slot in slots.items():
+        return person
+
+    async def retry_guest_revocations(self, person: str | None = None) -> list[str]:
+        """Behåll varje plats tills integrationen kan ge ett entydigt svar."""
+        failed: set[str] = set()
+        async with self._guest_revocation_lock:
+            for pending in self.store.guest_revocations(person):
+                door_id = pending["door"]
+                if not await self._revoke_queued_guest(pending):
+                    failed.add(door_id)
+                    continue
+                self.store.finish_guest_revocation(pending)
+        return sorted(failed)
+
+    async def _revoke_queued_guest(self, pending: Row) -> bool:
+        try:
+            entry_id = await self.slot_entry_id(pending["door"])
+        except (HTTPException, HTTPError):
+            _LOGGER.warning("revoke: no slot table for door %s", pending["door"])
+            return False
+        ok, response = await self.ha.call_service_result(
+            "hemnyckel", "revoke_guest_code",
+            {"slot": pending["slot"], "entry_id": entry_id,
+             "expected_name": pending["person"],
+             "created_before": _iso_until(pending["requested"])},
+        )
+        row = response.get(entry_id) if ok and isinstance(response, dict) else None
+        if isinstance(row, dict) and row.get("slot") == pending["slot"]:
+            if row.get("revoked") is True or row.get("already_clear") is True:
+                return True
+            if row.get("guest_changed") is True:
+                _LOGGER.info("revoke: door %s slot %s has a newer guest",
+                             pending["door"], pending["slot"])
+                return True
+        _LOGGER.warning("revoke: door %s slot %s not confirmed; will retry",
+                        pending["door"], pending["slot"])
+        return False
+
+    async def run_guest_revocations(self) -> None:
+        while True:
+            await asyncio.sleep(_GUEST_REVOKE_INTERVAL)
             try:
-                entry_id = await self.slot_entry_id(door_id)
-            except HTTPException:
-                _LOGGER.warning("revoke: no slot table for door %s", door_id)
-                continue
-            ok = await self.ha.call_service(
-                "hemnyckel", "revoke_guest_code",
-                {"slot": int(slot), "entry_id": entry_id},
-            )
-            if not ok:
-                _LOGGER.warning("revoke: door %s slot %s not reached", door_id, slot)
+                await self.retry_guest_revocations()
+            except Exception:
+                _LOGGER.exception("could not retry guest revocations")
 
     async def revoke_person_codes(self, person: str, *,
                                   skip: set[tuple[str, int]] | None = None) -> list[str]:
@@ -2315,9 +2347,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             raise HTTPException(401, "invalid device token")
         found = dict(device)
         if _guest_expired(found):
-            # Refuse the guest and take the lock codes with them — once, when
-            # the refusal first happens, not on every request that follows.
-            await state.revoke_invite_codes(found["id"])
+            person = state.queue_invite_revocations(found["id"])
+            if person:
+                await state.retry_guest_revocations(person)
             raise HTTPException(403, "guest access has expired")
         return found
 
@@ -2336,7 +2368,10 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         energy_task = asyncio.create_task(state.run_energy()) if cfg.energy_enabled else None
         waste_task = asyncio.create_task(state.run_waste())
         alert_task = asyncio.create_task(state.run_open_alerts())
+        revoke_task = asyncio.create_task(state.run_guest_revocations())
         yield
+        revoke_task.cancel()
+        await asyncio.gather(revoke_task, return_exceptions=True)
         task.cancel()
         if energy_task is not None:
             energy_task.cancel()
@@ -3209,12 +3244,16 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             raise HTTPException(409, "you cannot remove your own device")
         if target["role"] == "owner" and state.store.owner_count() <= 1:
             raise HTTPException(409, "the last owner cannot be removed")
-        # The guest's lock codes go with their device, best-effort.
+        # Telefonen spärras även när låset är offline. Kön sparas först.
         person = str(target["person"]) if target["person"] else None
-        await state.revoke_invite_codes(device_id)
+        queued_person = state.queue_invite_revocations(device_id)
         state.store.remove_device(device_id)
         if person:
             state.mqtt.refresh(person)
+        if queued_person:
+            failed = await state.retry_guest_revocations(queued_person)
+            if failed:
+                return {"ok": True, "pending_doors": failed}
         return {"ok": True}
 
     @api.post("/devices/{device_id}/role")

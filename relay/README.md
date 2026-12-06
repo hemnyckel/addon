@@ -181,9 +181,10 @@ invitation.
 
 The created code(s) are returned **once** in the invite response, each with its
 door, and are never logged or stored; the relay keeps only the slot numbers.
-Revoking the guest device — or refusing an expired guest — revokes those codes
-best-effort, so an unreachable lock never fails the revocation. A guest who
-*does* install the app redeems the invitation code exactly as before.
+Revoking the last guest device blocks app access immediately. If a lock does
+not confirm that its guest code was cleared, the relay reports that door and
+keeps trying, even after a restart. A guest who *does* install the app redeems
+the invitation code exactly as before.
 
 ## Person icons
 

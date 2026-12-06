@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -550,6 +551,8 @@ class FakeHa:
         self.calls.append((domain, service, data))
         if service in self.responses:
             return self.ok, self.responses[service]
+        if service == "revoke_guest_code":
+            return self.ok, {data["entry_id"]: {"slot": data["slot"], "revoked": True}}
         response = self.response
         # The integration writes the code it is given; mirror that so a test can
         # tell one guest code from a per-door lottery.
@@ -712,12 +715,83 @@ def test_revoking_a_guest_revokes_the_lock_codes(cfg):
         fake.calls.clear()
         assert client.delete(f"/api/devices/{token}", headers=owner).json() == {"ok": True}
 
-        assert ("hemnyckel", "revoke_guest_code",
-                {"slot": 6, "entry_id": "ent-front"}) in fake.calls
-        # The slots are forgotten with the codes, so nothing is retried.
+        [(domain, service, data)] = fake.calls
+        assert (domain, service) == ("hemnyckel", "revoke_guest_code")
+        assert data["slot"] == 6 and data["entry_id"] == "ent-front"
+        assert data["expected_name"] == "Städ"
+        assert datetime.fromisoformat(data["created_before"]).tzinfo == UTC
         assert hmk.store.invite(invite["code"])["slots"] is None
+        assert hmk.store.guest_revocations() == []
         assert client.get("/api/state",
                           headers={"Authorization": f"Bearer {token}"}).status_code == 401
+
+
+def test_unconfirmed_revocation_survives_restart_without_retrying_confirmed_doors(cfg):
+    fake = FakeHa(
+        states=guest_sensor_states(("front", "Ytterdörren", "ent-front"),
+                                   ("back", "Källardörren", "ent-back")),
+        response={
+            "ent-front": {"slot": 6, "code": "111111"},
+            "ent-back": {"slot": 7, "code": "111111"},
+        },
+        responses={"revoke_guest_code": {"ent-front": {"slot": 6, "revoked": True}}},
+    )
+    app = guest_client(cfg, fake, two_doors=True)
+    with TestClient(app) as client:
+        owner = pair_owner(client, app.state.hmk)
+        invite = guest_invite(client, owner, doors=["front", "back"])
+        token = client.post("/api/pair", json={"code": invite["code"], "name": "Städ"}).json()[
+            "device_token"
+        ]
+        result = client.delete(f"/api/devices/{token}", headers=owner)
+        assert result.json() == {"ok": True, "pending_doors": ["back"]}
+        assert client.get("/api/state", headers={"Authorization": f"Bearer {token}"}).status_code == 401
+        [pending] = app.state.hmk.store.guest_revocations()
+        assert (pending["door"], pending["slot"]) == ("back", 7)
+        cutoff = _call_cutoff(fake, "ent-back")
+
+    restarted = guest_client(cfg, fake).state.hmk
+    fake.calls.clear()
+    fake.ok = False
+    assert asyncio.run(restarted.retry_guest_revocations()) == ["back"]
+    assert len(restarted.store.guest_revocations()) == 1
+    assert _call_cutoff(fake, "ent-back") == cutoff
+
+    fake.calls.clear()
+    fake.ok = True
+    fake.responses["revoke_guest_code"] = {"ent-back": {"slot": 7, "already_clear": True}}
+    assert asyncio.run(restarted.retry_guest_revocations()) == []
+    assert restarted.store.guest_revocations() == []
+    assert _call_cutoff(fake, "ent-back") == cutoff
+
+
+def test_removing_one_phone_keeps_the_shared_code_until_the_last_phone(cfg):
+    fake = FakeHa(
+        states=guest_sensor_states(("front", "Ytterdörren", "ent-front")),
+        response={"ent-front": {"slot": 6, "code": "111111"}},
+    )
+    app = guest_client(cfg, fake)
+    with TestClient(app) as client:
+        state = app.state.hmk
+        owner = pair_owner(client, state)
+        invite = guest_invite(client, owner)
+        first = client.post("/api/pair", json={"code": invite["code"], "name": "First"}).json()[
+            "device_token"
+        ]
+        second = "second-guest-device"
+        state.store.add_guest(second, "Städ", ["front"], invite["expires_at"])
+        fake.calls.clear()
+        assert client.delete(f"/api/devices/{first}", headers=owner).json() == {"ok": True}
+        assert fake.calls == []
+        assert state.store.guest_slots("Städ") == {"front": 6}
+        assert client.delete(f"/api/devices/{second}", headers=owner).json() == {"ok": True}
+        assert _call_cutoff(fake, "ent-front")
+
+
+def _call_cutoff(fake: FakeHa, entry_id: str) -> str:
+    [data] = [data for _, service, data in fake.calls
+              if service == "revoke_guest_code" and data["entry_id"] == entry_id]
+    return data["created_before"]
 
 
 def test_an_expired_guest_revokes_its_code_once(cfg):
@@ -739,9 +813,8 @@ def test_an_expired_guest_revokes_its_code_once(cfg):
         auth = {"Authorization": f"Bearer {token}"}
         fake.calls.clear()
         assert client.get("/api/state", headers=auth).status_code == 403
-        revokes = [c for c in fake.calls if c[1] == "revoke_guest_code"]
-        assert revokes == [("hemnyckel", "revoke_guest_code",
-                            {"slot": 6, "entry_id": "ent-front"})]
+        cutoff = _call_cutoff(fake, "ent-front")
+        assert cutoff
 
         # The refusal is honest: it revokes when it refuses, not on every request.
         fake.calls.clear()
