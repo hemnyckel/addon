@@ -14,7 +14,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from .config import Config
+from .config import Config, Door
 
 
 def _to_epoch(value: Any, fallback: float | None = None) -> float:
@@ -157,12 +157,18 @@ def from_garage(cfg: Config, event: dict[str, Any]) -> dict[str, Any] | None:
     door = cfg.door_by_garage_sensor(entity_id)
     if door is None:
         return None
+    if door.closed_contact or door.open_contact:
+        return None  # Reläet bekräftar båda trådlösa givarna före händelsen.
     if (data.get("new_state") or {}).get("state") != "on":
         return None
-    opened = entity_id == door.open_sensor
+    return garage_arrival(door, entity_id == door.open_sensor,
+                          _to_epoch(event.get("time_fired_ts") or event.get("time_fired")))
+
+
+def garage_arrival(door: Door, opened: bool, timestamp: float) -> dict[str, Any]:
     return {
         "id": uuid.uuid4().hex,
-        "ts": _to_epoch(event.get("time_fired_ts") or event.get("time_fired")),
+        "ts": timestamp,
         "door": door.id,
         "person": None,
         "slot": None,

@@ -31,7 +31,7 @@ from httpx import HTTPError
 from . import __version__, avatar, energy, live, proximity, waste
 from .apns import ApnsClient
 from .config import Config, Door, load_config, normalize_env
-from .events import from_ha
+from .events import _to_epoch, from_ha, garage_arrival
 from .ha import HaClient
 from .mqtt import MqttBridge
 from .store import EVENTS_MAX, Store
@@ -56,6 +56,7 @@ _WIFI_REMAP = 60.0
 _LIVE_LINGER = 60
 # How long an app-initiated action stays eligible for attribution.
 _ATTRIBUTION_TTL = 20
+_GARAGE_ATTRIBUTION_TTL = 40
 # Method text shown for an action the app caused.
 _APP_METHOD = "App"
 # A garage door is driven by impulses: the ESPHome device owns the interlock
@@ -71,8 +72,10 @@ _GARAGE_ACTIONS = {
 # How long we wait before reading the sensors again to confirm a garage action:
 # long enough for the motor to leave the end position, short enough to be snappy.
 _GARAGE_CONFIRM_DELAY = 1.6
+# En magnet kan passera givaren precis innan porten stannar.
+_GARAGE_END_SETTLE = 1.5
 # Hur ofta påminnelsen tittar på portarna (sekunder).
-_OPEN_ALERT_INTERVAL = 60
+_OPEN_ALERT_INTERVAL = 15
 _GUEST_REVOKE_INTERVAL = 60
 # A lock with no attribution that follows an unlock within this window is the
 # lock's own auto-relock (the lock reports it as "unattributed", like any other).
@@ -600,6 +603,9 @@ class State:
         # Sedan när en port stått öppen, och om vi redan påmint för den öppningen.
         self._open_since: dict[str, float] = {}
         self._open_alerted: set[str] = set()
+        self._garage_quiet_since: dict[str, float | None] = {}
+        self._garage_arrivals: dict[str, asyncio.Task[None]] = {}
+        self._garage_commands = {door.id: asyncio.Lock() for door in cfg.doors if door.is_garage}
         # Pairing attempts per client, to bound brute force.
         self._pair_attempts: dict[str, list[float]] = {}
         # Whether the journal's read path was already reported as diverging, so
@@ -786,6 +792,7 @@ class State:
                 # Det som är värt att behålla här är en telefon som landar på
                 # hemmanätet (närvaro) — och en garageport som når ett ändläge.
                 self.note_wifi_state(event)
+                self._schedule_garage_arrival(event)
             mapped = from_ha(self.cfg, event)
             if mapped is None:
                 return
@@ -802,22 +809,73 @@ class State:
                     method="Hemsmart",
                 )
                 return
-            self._attribute(mapped)
-            self._classify_auto_relock(mapped)
-            self._track_unlock(mapped)
-            previous = self.store.last_event(mapped["door"])
-            self.store.add_event(mapped)
-            # The journal's pulse moved: publish it now, so Home Assistant sees
-            # the journal is receiving without waiting for the quiet timer.
-            self.mqtt.publish_state()
-            # A new last_seen is a change to the person's state (rule 6).
-            if mapped.get("person"):
-                self.mqtt.refresh(mapped["person"])
-            await self.broadcast(mapped)
-            await self.notify(mapped, previous=previous)
-            await self.update_live_activity(mapped)
+            await self._record_door_event(mapped)
         except Exception:
             _LOGGER.exception("failed to handle Home Assistant event")
+
+    def _schedule_garage_arrival(self, event: dict[str, Any]) -> None:
+        data = event.get("data") or {}
+        entity_id = data.get("entity_id") or ""
+        door = self.cfg.door_by_garage_sensor(entity_id)
+        if door is None or entity_id not in (door.closed_contact, door.open_contact):
+            return
+        before = (data.get("old_state") or {}).get("state")
+        after = (data.get("new_state") or {}).get("state")
+        if before == after:
+            return
+        if entity_id == door.open_contact and after != "off":
+            self._open_since.pop(door.id, None)
+            self._garage_quiet_since.pop(door.id, None)
+        task = self._garage_arrivals.pop(door.id, None)
+        if task is not None:
+            task.cancel()
+        timestamp = _to_epoch(event.get("time_fired_ts") or event.get("time_fired"))
+        arrival = None
+        if before == "on" and after == "off":
+            arrival = "open" if entity_id == door.open_contact else "closed"
+        self._garage_arrivals[door.id] = asyncio.create_task(
+            self._confirm_garage_position(door, arrival, timestamp)
+        )
+
+    async def _confirm_garage_position(self, door: Door, arrival: str | None, timestamp: float) -> None:
+        try:
+            await asyncio.sleep(_GARAGE_END_SETTLE)
+            position = await self._garage_contact_position(door)
+        finally:
+            if self._garage_arrivals.get(door.id) is asyncio.current_task():
+                self._garage_arrivals.pop(door.id)
+        if position is None:
+            return
+        if position == "open":
+            self._open_since.setdefault(door.id, timestamp)
+        elif position == "closed":
+            self._open_since.pop(door.id, None)
+            self._garage_quiet_since.pop(door.id, None)
+            self._open_alerted.discard(door.id)
+        previous = self.store.last_event(door.id)
+        opened = position == "open"
+        try:
+            if position == arrival and (previous is None or previous["door_open"] is not opened):
+                await self._record_door_event(garage_arrival(door, opened, timestamp),
+                                              broadcast=False)
+            elif self.cfg.live_enabled:
+                await self._sync_existing_garage_activities(door, position, timestamp)
+        except Exception:
+            _LOGGER.exception("could not update the garage position")
+
+    async def _record_door_event(self, mapped: dict[str, Any], *, broadcast: bool = True) -> None:
+        self._attribute(mapped)
+        self._classify_auto_relock(mapped)
+        self._track_unlock(mapped)
+        previous = self.store.last_event(mapped["door"])
+        self.store.add_event(mapped)
+        self.mqtt.publish_state()
+        if mapped.get("person"):
+            self.mqtt.refresh(mapped["person"])
+        if broadcast:
+            await self.broadcast(mapped)
+        await self.notify(mapped, previous=previous)
+        await self.update_live_activity(mapped)
 
     # -- attribution ----------------------------------------------------------
     def note_app_action(self, door_id: str, action: str, device: dict[str, Any],
@@ -831,11 +889,13 @@ class State:
         screens, "Hemsmart" when the family's home app asked instead. Both are
         the same kind of fact — whose phone it was — so both take the same path.
         """
+        door = self.cfg.door(door_id)
+        ttl = _GARAGE_ATTRIBUTION_TTL if door is not None and door.is_garage else _ATTRIBUTION_TTL
         self._pending_attributions[(door_id, action)] = {
             "person": device.get("person") or None,
             "device": device.get("name"),
             "method": method,
-            "expires": time.time() + _ATTRIBUTION_TTL,
+            "expires": time.time() + ttl,
         }
 
     def _attribute(self, ev: dict[str, Any]) -> None:
@@ -891,7 +951,7 @@ class State:
         else:
             verb = "Låstes upp" if ev["action"] == "unlock" else "Låstes"
         when = time.strftime("%H:%M", time.localtime(ev["ts"]))
-        return {
+        payload = {
             "aps": {
                 "alert": {
                     "title": door.name,
@@ -899,14 +959,19 @@ class State:
                     "body": f"{verb} {when}",
                 },
                 "sound": "default",
-                "category": "DOOR_EVENT",
+                "category": "GARAGE_EVENT" if door.is_garage else "DOOR_EVENT",
                 "interruption-level": "time-sensitive",
                 "thread-id": f"door-{door.id}",
                 "mutable-content": 1,
                 "relevance-score": 1.0,
             },
-            "event": {**ev, "door_name": door.name},
+            "garage_event" if door.is_garage else "event": {
+                **ev, "door_name": door.name, "kind": door.kind,
+            },
         }
+        if door.is_garage:
+            payload["door"] = door.id
+        return payload
 
     async def notify(self, ev: dict[str, Any], *,
                      previous: dict[str, Any] | None = None) -> None:
@@ -972,24 +1037,41 @@ class State:
         door = self.cfg.door(ev["door"])
         if door is None:
             return
-        # En port är inte ett lås: kortet visar lås/upplåst med en låsknapp,
-        # vilket skulle ljuga om porten. Portens läge finns i appen.
-        if door.is_garage:
-            return
         locked = ev["action"] != "unlock"
+        attributes = {"doorID": door.id, "doorName": door.name}
+        if door.is_garage:
+            attributes["kind"] = "garage"
         state = live.content_state(
             locked=locked,
             since=ev["ts"],
             person=ev.get("person"),
             method=ev.get("method"),
             source=ev.get("source"),
+            open_=not locked if door.is_garage else None,
         )
+        if door.is_garage:
+            state["garagePosition"] = "closed" if locked else "open"
         if locked:
             await self._lock_live_activity(door, state)
         else:
-            await self._start_or_update_live_activity(
-                door, {"doorID": door.id, "doorName": door.name}, state
-            )
+            await self._start_or_update_live_activity(door, attributes, state)
+
+    async def _sync_existing_garage_activities(self, door: Door, position: str, since: float) -> None:
+        opened = {"open": True, "closed": False}.get(position)
+        state = live.content_state(locked=position == "closed", since=since, open_=opened)
+        state["garagePosition"] = position
+        if position == "closed":
+            await self._lock_live_activity(door, state)
+            return
+        sends = []
+        for row in self.store.live_activities(door.id):
+            self._cancel_live_end(row["device"], door.id)
+            if row["token"]:
+                sends.append(self._live_send(
+                    row["device"], door, row["token"], live.update_payload(state=state),
+                    push_type="update", priority=10, ttl=_LIVE_TTL,
+                ))
+        await self._send_live(sends)
 
     async def _start_or_update_live_activity(
         self, door: Door, attributes: dict[str, Any], state: dict[str, Any]
@@ -1341,18 +1423,49 @@ class State:
             minutes = self._open_alert_minutes(door)
             if minutes <= 0:
                 continue
-            state = await self._garage_state(door)
-            if state["open"] is not True:
-                # Stängd (eller okänd): nästa öppning börjar om från noll.
+            position = await self._garage_contact_position(door)
+            if position is None:
+                state = await self._garage_state(door)
+                position = {True: "open", False: "closed"}.get(state["open"], "unknown")
+            if position != "open":
                 self._open_since.pop(door.id, None)
-                self._open_alerted.discard(door.id)
+                self._garage_quiet_since.pop(door.id, None)
+                if position == "closed":
+                    self._open_alerted.discard(door.id)
                 continue
             since = self._open_since.setdefault(door.id, moment)
             if door.id in self._open_alerted:
                 continue
-            if moment - since >= minutes * 60:
+            quiet_since = await self._garage_silence_since(door, moment, since)
+            if quiet_since is not None and moment - quiet_since >= minutes * 60:
                 self._open_alerted.add(door.id)
                 await self.send_open_alert(door, int((moment - since) // 60))
+
+    async def _garage_silence_since(self, door: Door, now: float, opened: float) -> float | None:
+        sensors = [entity.strip() for entity in (door.open_alert_motion or "").split(",")
+                   if entity.strip()]
+        if not sensors:
+            return opened
+        camera_fps = [entity.strip() for entity in (door.open_alert_camera_fps or "").split(",")
+                      if entity.strip()]
+        try:
+            states = await asyncio.gather(*(self.ha.entity_details(entity) for entity in sensors))
+            fps = await asyncio.gather(*(self.ha.entity_state(entity) for entity in camera_fps))
+            cameras_ready = all(float(value or 0) > 0 for value in fps)
+        except (HTTPError, ValueError):
+            self._garage_quiet_since[door.id] = None
+            return None
+        if not cameras_ready or any(not reading or reading.get("state") != "off" for reading in states):
+            self._garage_quiet_since[door.id] = None
+            return None
+
+        # HA:s senaste övergång till av fångar även rörelse mellan två avläsningar.
+        last_active = max(_to_epoch(reading.get("last_changed"), now)
+                          for reading in states if reading is not None)
+        quiet_since = self._garage_quiet_since.get(door.id, opened)
+        if quiet_since is None:
+            quiet_since = self._garage_quiet_since[door.id] = now
+        return max(opened, quiet_since, last_active)
 
     def open_alert_payload(self, door: Door, minutes: int) -> dict[str, Any]:
         """The reminder itself: a question, and the door it is about."""
@@ -1363,7 +1476,7 @@ class State:
                 "body": "Ska den vara öppen? Öppna appen för att se garaget.",
             },
             "sound": "default",
-            "category": "DOOR_EVENT",
+            "category": "GARAGE_EVENT",
             "interruption-level": "time-sensitive",
             "thread-id": f"door-{door.id}",
             "mutable-content": 1,
@@ -1376,6 +1489,9 @@ class State:
             # språk. Den svenska aps-texten är bara fallback.
             "garage": {"door": door.id, "door_name": door.name, "minutes": minutes},
         }
+        if door.open_alert_motion:
+            aps["alert"]["body"] = "Ingen aktivitet i garaget på ett tag. Öppna appen för att se porten."
+            payload["garage"]["without_activity"] = True
         if door.snapshot_entity:
             # The app's notification extension prefixes this with the relay it is
             # paired to and fetches it with its own token — so the relay never has
@@ -1715,7 +1831,8 @@ class State:
         if door is None:
             raise HTTPException(400, "unknown door")
         if door.is_garage:
-            return await self._do_garage_action(door, action, device)
+            async with self._garage_commands[door.id]:
+                return await self._do_garage_action(door, action, device)
         if action not in ("lock", "unlock"):
             raise HTTPException(400, "unknown action")
         if device is not None:
@@ -1756,16 +1873,27 @@ class State:
             position = None
         return {"open": position, "moving": moving}
 
-    async def _garage_contact_position(self, door: Door) -> str | None:
-        """Läs trådlösa ändlägen för visning. En dörrkontakt är av vid magneten."""
+    async def _garage_contact_position(self, door: Door, *, settled: bool = False) -> str | None:
+        """En dörrkontakt är av vid magneten. För riktning måste ändläget ha stabiliserats."""
         if not (door.closed_contact or door.open_contact):
             return None
         if not door.closed_contact or not door.open_contact or door.closed_contact == door.open_contact:
             return "unknown"
         try:
-            closed_end_open, open_end_open = await asyncio.gather(
-                self._entity_on(door.closed_contact), self._entity_on(door.open_contact),
-            )
+            if settled:
+                details = await asyncio.gather(
+                    self.ha.entity_details(door.closed_contact), self.ha.entity_details(door.open_contact)
+                )
+                now = time.time()
+                if any(not item or item.get("state") not in ("on", "off")
+                       or now - _to_epoch(item.get("last_changed"), now) < _GARAGE_END_SETTLE
+                       for item in details):
+                    return "unknown"
+                closed_end_open, open_end_open = (item["state"] == "on" for item in details)
+            else:
+                closed_end_open, open_end_open = await asyncio.gather(
+                    self._entity_on(door.closed_contact), self._entity_on(door.open_contact),
+                )
         except HTTPError:
             return "unknown"
         if closed_end_open is None or open_end_open is None:
@@ -1789,11 +1917,22 @@ class State:
         if spec is None:
             raise HTTPException(400, "unknown action")
         field, event_action = spec
+        use_contacts = door.has_contact_control and action in ("open", "close")
+        if use_contacts:
+            field = "pulse_button"  # Samma spärrade knapp som tidigare; aldrig Testpuls.
         entity_id = getattr(door, field, None)
         if not entity_id:
             raise HTTPException(400, f"{door.id} has no {field.replace('_', ' ')}")
 
         before = await self._garage_state(door)
+        if use_contacts:
+            expected = "closed" if action == "open" else "open"
+            position = await self._garage_contact_position(door, settled=True)
+            if before["moving"] is not False or position != expected:
+                return {"ok": False, "confirmed": False, "detail": "end position not confirmed"}
+        if door.has_contact_control and action == "stop":
+            if before["moving"] is not True or await self._garage_contact_position(door) != "between":
+                return {"ok": False, "confirmed": False, "detail": "not moving"}
         if action == "open" and before["open"] is True:
             return {"ok": False, "confirmed": False, "detail": "already open"}
         if action == "close" and before["open"] is False:
@@ -1808,14 +1947,23 @@ class State:
             # pressed, exactly like an app-initiated lock.
             self.note_app_action(door.id, event_action, device)
 
-        ok = await self.ha.call_service("button", "press", {"entity_id": entity_id})
+        try:
+            ok = await self.ha.call_service("button", "press", {"entity_id": entity_id})
+        except HTTPError:
+            ok = False
         if not ok:
+            if event_action is not None:
+                self._pending_attributions.pop((door.id, event_action), None)
             return {"ok": False, "confirmed": False}
 
         await asyncio.sleep(_GARAGE_CONFIRM_DELAY)
         after = await self._garage_state(door)
         confirmed: bool | None
-        if action == "stop":
+        if use_contacts:
+            position = await self._garage_contact_position(door)
+            confirmed = (None if position in (None, "unknown", "conflict") or after["moving"] is None
+                         else after["moving"] and position != expected)
+        elif action == "stop":
             confirmed = None if after["moving"] is None else after["moving"] is False
         elif action == "pulse":
             # Impulsen startar porten; rörelseflaggan är kvittot.
@@ -1844,6 +1992,8 @@ class State:
                 # i stället för att gissa ett läge.
                 "tracking": bool(door.closed_sensor and door.open_sensor),
                 "garage_position": contact_position,
+                "garage_contact_control": door.has_contact_control,
+                "garage_can_stop": bool(door.stop_button),
                 "last_event": self.store.last_event(door.id),
             }
         locked = None
@@ -2394,6 +2544,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         alert_task = asyncio.create_task(state.run_open_alerts())
         revoke_task = asyncio.create_task(state.run_guest_revocations())
         yield
+        for arrival in state._garage_arrivals.values():
+            arrival.cancel()
+        await asyncio.gather(*state._garage_arrivals.values(), return_exceptions=True)
         revoke_task.cancel()
         await asyncio.gather(revoke_task, return_exceptions=True)
         task.cancel()
@@ -3649,11 +3802,19 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             state.store.set_waste_activity(device["id"], str(payload.get("apns_token") or ""))
             return {"ok": True}
         door_id = str(payload.get("door") or "")
-        if cfg.door(door_id) is None:
+        door = cfg.door(door_id)
+        if door is None:
             raise HTTPException(400, "unknown door")
-        state.store.set_live_activity(
-            device["id"], door_id, str(payload.get("apns_token") or "")
-        )
+        token = str(payload.get("apns_token") or "")
+        state.store.set_live_activity(device["id"], door_id, token)
+        if door.is_garage and token and door.closed_contact and door.open_contact:
+            position = await state._garage_contact_position(door)
+            if position == "closed":
+                # En fördröjd push-to-start kan registrera kortet efter att
+                # stängningshändelsen redan passerat.
+                content = live.content_state(locked=True, open_=False, since=time.time())
+                content["garagePosition"] = "closed"
+                await state._end_live_for_device(device["id"], door, content)
         return {"ok": True}
 
     @api.delete("/live/activity")

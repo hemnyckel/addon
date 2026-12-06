@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -124,6 +125,43 @@ def test_only_one_reminder_per_opening(garage_cfg):
     tick(state, 1_000.0 + 40 * 60)
 
     assert len(state.apns.sent) == 1
+
+
+def test_wireless_open_alert_requires_ten_quiet_minutes_and_working_cameras(garage_cfg):
+    door = garage_cfg.doors[0]
+    door.closed_contact = "binary_sensor.closed_contact"
+    door.open_contact = "binary_sensor.open_contact"
+    door.open_alert_motion = "binary_sensor.camera_person, binary_sensor.ptz_person"
+    door.open_alert_camera_fps = "sensor.camera_fps"
+
+    class CameraHa(FakeHa):
+        motion_ended = 500
+        fps = "5"
+
+        async def entity_state(self, entity_id):
+            return {door.closed_contact: "on", door.open_contact: "off",
+                    "sensor.camera_fps": self.fps}.get(entity_id)
+
+        async def entity_details(self, entity_id):
+            changed = self.motion_ended if entity_id == "binary_sensor.ptz_person" else 0
+            return {"state": "off", "last_changed": datetime.fromtimestamp(changed, timezone.utc).isoformat()}
+
+    ha = CameraHa()
+    state, _ = make(garage_cfg, ha)
+    tick(state, 1_000)
+    ha.motion_ended = 1_580  # En kort rörelse mellan två avläsningar.
+    tick(state, 1_600)
+    assert state.apns.sent == []
+    ha.fps = "0"
+    tick(state, 2_180)
+    assert state.apns.sent == []
+    ha.fps = "5"
+    tick(state, 2_181)
+    tick(state, 2_780)
+    assert state.apns.sent == []
+    tick(state, 2_781)
+    assert len(state.apns.sent) == 1
+    assert state.apns.sent[0]["payload"]["garage"]["without_activity"] is True
 
 
 def test_closing_arms_the_next_opening(garage_cfg):

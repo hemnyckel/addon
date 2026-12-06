@@ -44,10 +44,19 @@ class Door:
     snapshot_entity: str | None = None     # camera.* som ger en bild
     closed_contact: str | None = None      # lägesvisning: "off" när porten är helt stängd
     open_contact: str | None = None        # lägesvisning: "off" när porten är helt öppen
+    contact_control: bool = False           # tillåt riktad impuls från bekräftat ändläge
+    open_alert_motion: str = ""             # kommaavgränsade aktivitetsgivare
+    open_alert_camera_fps: str = ""         # kommaavgränsade kameradiagnoser
 
     @property
     def is_garage(self) -> bool:
         return self.kind == "garage"
+
+    @property
+    def has_contact_control(self) -> bool:
+        return bool(self.contact_control and self.closed_contact and self.open_contact
+                    and self.closed_contact != self.open_contact
+                    and self.pulse_button and self.moving_sensor)
 
 
 @dataclass
@@ -141,7 +150,10 @@ class Config:
         for door in self.doors:
             if not door.is_garage:
                 continue
-            if entity_id and entity_id in (door.closed_sensor, door.open_sensor):
+            sensors = (door.closed_contact, door.open_contact)
+            if not any(sensors):
+                sensors = (door.closed_sensor, door.open_sensor)
+            if entity_id and entity_id in sensors:
                 return door
         return None
 

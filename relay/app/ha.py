@@ -279,6 +279,10 @@ class HaClient:
         return resp.content
 
     async def entity_state(self, entity_id: str) -> str | None:
+        details = await self.entity_details(entity_id)
+        return details.get("state") if details is not None else None
+
+    async def entity_details(self, entity_id: str) -> dict[str, Any] | None:
         if self._http is None:
             return None
         resp = await self._http.get(
@@ -287,7 +291,7 @@ class HaClient:
         )
         if resp.status_code != 200:
             return None
-        return resp.json().get("state")
+        return resp.json()
 
     async def base_url(self) -> str:
         """The origin a browser reaches Home Assistant at, or "".

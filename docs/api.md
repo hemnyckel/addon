@@ -170,10 +170,22 @@ is needed for these two options.
 | `off` | `off` | `conflict` |
 | Either missing, unknown or unavailable | | `unknown` |
 
-These contacts supply the displayed position. The local `closed_sensor` and
-`open_sensor` still supply `open` and `tracking` for command selection, event
-attribution and open-too-long reminders. Leaving both contact options unset
-keeps the existing behavior.
+These contacts supply the displayed position, end-of-travel events and
+open-too-long reminders. A short change that disappears before the position
+settles does not generate an arrival event. The local `closed_sensor` and
+`open_sensor` still supply the original `open` and `tracking` fields.
+
+`contact_control: true` opts in to directional commands using the same guarded
+`pulse_button`. `open` requires a confirmed closed position and `close` a
+confirmed open position, with the ESPHome `moving_sensor` reporting idle.
+`garage_contact_control` tells the app whether to use these checks and
+`garage_can_stop` tells it whether a stop button is configured.
+
+`open_alert_motion` accepts a comma-separated list of Home Assistant binary
+sensors for motion or presence inside the garage. All must report `off` for the
+quiet window. The optional `open_alert_camera_fps` lists numeric camera health
+sensors: a camera reporting zero or unavailable restarts the quiet window
+when it recovers. No alert or camera signal issues a motor command.
 
 Four actions, each one button press:
 

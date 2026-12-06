@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 
 import pytest
 
@@ -67,6 +68,11 @@ class FakeHa:
 
     async def entity_state(self, entity_id: str) -> str | None:
         return self.states.get(entity_id)
+
+    async def entity_details(self, entity_id: str) -> dict | None:
+        if entity_id in self.states:
+            return {"state": self.states[entity_id], "last_changed": datetime.fromtimestamp(100, timezone.utc).isoformat()}
+        return None
 
 
 def make_state(cfg, ha: FakeHa) -> State:
@@ -136,6 +142,74 @@ def test_wireless_contacts_do_not_override_the_wired_position_for_commands(garag
     assert snapshot["open"] is False
     assert result == {"ok": False, "confirmed": False, "detail": "already closed"}
     assert ha.calls == []
+
+
+@pytest.mark.parametrize(("action", "closed", "opened", "moving", "allowed"), [
+    ("open", "off", "on", "off", True),
+    ("close", "on", "off", "off", True),
+    ("close", "off", "on", "off", False),
+    ("open", "on", "on", "off", False),
+    ("open", "off", "off", "off", False),
+    ("open", "off", "unavailable", "off", False),
+    ("open", "off", "on", "on", False),
+    ("close", "on", "off", "unavailable", False),
+])
+def test_directed_contact_command_requires_the_correct_end_and_idle_motor(
+    garage_cfg, monkeypatch, action, closed, opened, moving, allowed,
+):
+    door = garage_cfg.doors[0]
+    door.closed_sensor = door.open_sensor = None
+    door.open_button = door.close_button = None
+    door.closed_contact = CLOSED_CONTACT
+    door.open_contact = OPEN_CONTACT
+    door.contact_control = True
+    monkeypatch.setattr("app.main._GARAGE_CONFIRM_DELAY", 0)
+
+    def motor_started(fake, _button):
+        fake.states.update({CLOSED_CONTACT: "on", OPEN_CONTACT: "on", MOVING_SENSOR: "on"})
+
+    ha = FakeHa({CLOSED_CONTACT: closed, OPEN_CONTACT: opened, MOVING_SENSOR: moving},
+                on_press=motor_started)
+    state = make_state(garage_cfg, ha)
+    result = asyncio.run(state.do_action(door.id, action))
+
+    assert result["ok"] is allowed
+    assert result["confirmed"] is allowed
+    assert ha.calls == ([("button", "press", {"entity_id": PULSE_BUTTON})] if allowed else [])
+
+
+def test_wireless_arrival_notifies_only_at_the_confirmed_end(garage_cfg, monkeypatch):
+    door = garage_cfg.doors[0]
+    door.closed_contact = CLOSED_CONTACT
+    door.open_contact = OPEN_CONTACT
+    monkeypatch.setattr("app.main._GARAGE_END_SETTLE", 0)
+    ha = FakeHa({CLOSED_CONTACT: "on", OPEN_CONTACT: "off"})
+    state = make_state(garage_cfg, ha)
+    monkeypatch.setattr(state.mqtt, "publish_state", lambda: None)
+    state.store.add_device("family", "Family phone", "owner")
+    state.store.set_apns("family", "notification-token", "Family", {})
+    state.store.set_live_start_token("family", "live-start-token")
+
+    async def report_open():
+        await state.on_ha_event({
+            "event_type": "state_changed",
+            "data": {"entity_id": OPEN_CONTACT, "old_state": {"state": "on"},
+                     "new_state": {"state": "off"}},
+        })
+        await state._garage_arrivals[door.id]
+
+    asyncio.run(report_open())
+    asyncio.run(report_open())
+    assert state.store.last_event(door.id)["door_open"] is True
+    pushes = [entry["payload"] for entry in state.apns.sent]
+    assert len(pushes) == 2  # En vanlig notis och en Live Activity, ingen dubblett.
+    assert pushes[0]["garage_event"]["kind"] == "garage"
+    assert pushes[1]["aps"]["attributes"]["kind"] == "garage"
+    assert pushes[1]["aps"]["content-state"]["garagePosition"] == "open"
+
+    ha.states[CLOSED_CONTACT] = "off"  # Båda givarna aktiva: ingen ny ändlägesnotis.
+    asyncio.run(report_open())
+    assert len(state.apns.sent) == 2
 
 
 def test_a_door_between_the_sensors_is_unknown_not_closed(garage_cfg):

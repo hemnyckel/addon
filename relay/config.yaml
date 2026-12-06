@@ -1,5 +1,5 @@
 name: "Hemnyckel"
-version: "0.10.42"
+version: "0.10.43"
 slug: "hemnyckel"
 description: "Hemnyckel-reläet: lokala låshändelser till Apple-notiser, och appens åtgärder tillbaka till Home Assistant."
 url: "https://github.com/hemnyckel/addon"
@@ -140,9 +140,12 @@ schema:
       close_button: str?
       stop_button: str?
       pulse_button: str?
-      # Trådlösa dörrkontakter för lägesvisning, en vid varje ändläge.
+      # Trådlösa ändlägen och valfri riktad styrning via den spärrade pulsknappen.
       closed_contact: str?
       open_contact: str?
+      contact_control: bool?
+      open_alert_motion: str?
+      open_alert_camera_fps: str?
       # En närvarogivare utanför dörren (t.ex. kamerans persondetektor).
       # Är den satt måste den vara "on" för att närhetsupplåsning ska ske —
       # och kravet gäller bara den här dörren.

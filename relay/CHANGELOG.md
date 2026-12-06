@@ -1,5 +1,13 @@
 # Ändringar
 
+## 0.10.43
+
+- Garageporten kan öppnas och stängas från ett bekräftat trådlöst ändläge
+  via ESPHomes spärrade pulsknapp. Journal, push och Live Activity följer
+  ändlägena.
+- En öppen port påminner efter tio minuters inaktivitet när garagekamerornas
+  aktivitetsgivare har konfigurerats och kamerorna fungerar.
+
 ## 0.10.42
 
 - Garageportens läge kan visas med två trådlösa ändlägeskontakter. Motorns
