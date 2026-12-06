@@ -44,6 +44,12 @@ class FakeHa:
     async def run(self) -> None:  # pragma: no cover - parity with HaClient
         return
 
+    async def entity_state(self, entity_id: str) -> str:
+        return "off"
+
+    async def camera_image(self, entity_id: str) -> bytes:
+        return b"snapshot"
+
     async def camera_stream_url(self, entity_id: str) -> str | None:
         if not self.stream or entity_id != CAMERA:
             return None
@@ -64,8 +70,14 @@ class FakeHa:
 def make(cfg, ha: FakeHa):
     app = create_app(cfg)
     app.state.hmk.ha = ha  # type: ignore[assignment]
-    app.state.hmk.store.add_device("d1", "iPhone")
+    app.state.hmk.store.add_device("d1", "iPhone", "owner")
     return app
+
+
+def start_garage_stream(client):
+    response = client.get("/api/camera/garage/stream?token=d1")
+    assert response.status_code == 200
+    return response.json()
 
 
 # -- the playlist rewrite ----------------------------------------------------
@@ -116,6 +128,7 @@ def test_a_camera_that_will_not_stream_is_a_bad_gateway(cfg):
 def test_the_playlist_is_rewritten_on_the_way_through(cfg):
     app = make(cfg, FakeHa())
     with TestClient(app) as client:
+        start_garage_stream(client)
         response = client.get(
             "/api/camera/garage/hls/abc123/master_playlist.m3u8?token=d1")
 
@@ -128,6 +141,7 @@ def test_a_segment_is_passed_through_untouched(cfg):
     ha = FakeHa()
     app = make(cfg, ha)
     with TestClient(app) as client:
+        start_garage_stream(client)
         response = client.get("/api/camera/garage/hls/abc123/segment/0.m4s?token=d1")
 
     assert response.status_code == 200
@@ -148,6 +162,7 @@ def test_the_players_hls_query_is_handed_on(cfg):
     ha = FakeHa()
     app = make(cfg, ha)
     with TestClient(app) as client:
+        start_garage_stream(client)
         client.get("/api/camera/garage/hls/abc123/playlist.m3u8"
                    "?token=d1&_HLS_msn=12&_HLS_part=3")
 
@@ -158,6 +173,7 @@ def test_a_plain_segment_request_carries_no_hls_query(cfg):
     ha = FakeHa()
     app = make(cfg, ha)
     with TestClient(app) as client:
+        start_garage_stream(client)
         client.get("/api/camera/garage/hls/abc123/segment/0.m4s?token=d1")
 
     assert ha.params is None
@@ -166,6 +182,7 @@ def test_a_playlist_request_warms_the_stream(cfg):
     ha = FakeHa()
     app = make(cfg, ha)
     with TestClient(app) as client:
+        start_garage_stream(client)
         client.get("/api/camera/garage/hls/abc123/playlist.m3u8?token=d1")
         warmer = app.state.hmk.warmer
 
@@ -176,6 +193,7 @@ def test_a_segment_alone_does_not_start_warming(cfg):
     ha = FakeHa()
     app = make(cfg, ha)
     with TestClient(app) as client:
+        start_garage_stream(client)
         client.get("/api/camera/garage/hls/abc123/segment/0.m4s?token=d1")
         warmer = app.state.hmk.warmer
 
@@ -188,3 +206,25 @@ def test_the_stream_says_where_it_came_from(cfg):
 
     assert body["source"] == "homeassistant"
     assert body["path"] == "/api/camera/garage/hls/abc123/master_playlist.m3u8"
+
+
+def test_a_stream_session_is_bound_to_the_camera_door(cfg):
+    class TwoCameras(FakeHa):
+        async def camera_stream_url(self, entity_id: str) -> str | None:
+            if entity_id == "camera.front":
+                return "/api/hls/front456/master_playlist.m3u8"
+            return await super().camera_stream_url(entity_id)
+
+    cfg.doors[1].snapshot_entity = "camera.front"
+    ha = TwoCameras()
+    app = make(cfg, ha)
+    app.state.hmk.store.add_device("family", "iPhone")
+
+    with TestClient(app) as client:
+        garage = start_garage_stream(client)["path"]
+        front = client.get("/api/camera/front/stream?token=family").json()["path"]
+        assert client.get(f"{front}?token=family").status_code == 200
+        assert client.get(f"{garage}?token=family").status_code == 403
+        wrong_session = garage.replace("/garage/", "/front/")
+        assert client.get(f"{wrong_session}?token=family").status_code == 403
+        assert ha.requested == ["front456/master_playlist.m3u8"]

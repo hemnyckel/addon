@@ -1,5 +1,12 @@
 # Ändringar
 
+## 0.10.44
+
+- Ägare tilldelar garageporten per person. Familj och gäster får portåtkomst
+  först när den tilldelas; gästens tidsschema och slutdatum gäller även porten.
+  Tilldelningen omfattar portkortet, kameran och styrningen. Befintliga
+  parkopplingar, låskoder och fingeravtryck finns kvar.
+
 ## 0.10.43
 
 - Garageporten kan öppnas och stängas från ett bekräftat trådlöst ändläge

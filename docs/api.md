@@ -110,6 +110,17 @@ its own — a keypad or fingerprint entry is never overwritten.
 
 ## Garage doors
 
+Från relä 0.10.44 har ägare alltid tillgång. Övriga får porten först när
+ägaren tilldelar den via `PUT /api/people/<person-id>/garage/<door-id>` med
+`{"allowed": true}` eller återkallar med `false`. Ägarens `GET /api/people` visar
+varje persons tilldelade portar i `garage_doors`. Tilldelningen följer personen
+vid parkoppling och namnbyte. Koppla fler telefoner till en befintlig person
+genom att ange personens namn i familjeinbjudan.
+
+Utan tilldelning visas inte porten i tillstånd eller historik, och styrning och
+kamera nekas. Gästens tilldelning är appåtkomst, omfattas av gästens schema och
+slutdatum och skriver ingen kod till ett fysiskt lås.
+
 A motorised garage door is not a lock: it is open, closed, or somewhere between
 the two, and it is driven by impulses rather than by a lock/unlock command. Such
 a door is configured with `kind: "garage"` instead of `lock_entity`, and the

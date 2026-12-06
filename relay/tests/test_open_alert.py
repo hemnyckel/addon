@@ -227,7 +227,7 @@ def test_the_snapshot_is_the_camera_still(garage_cfg):
     app = create_app(garage_cfg)
     hmk = app.state.hmk
     hmk.ha = FakeHa()  # type: ignore[assignment]
-    hmk.store.add_device("d1", "iPhone")
+    hmk.store.add_device("d1", "iPhone", "owner")
 
     with TestClient(app) as client:
         auth = {"Authorization": "Bearer d1"}
@@ -251,7 +251,7 @@ def test_a_door_without_a_camera_has_no_snapshot(garage_cfg):
     garage_cfg.doors[0].snapshot_entity = None
     app = create_app(garage_cfg)
     app.state.hmk.ha = FakeHa()  # type: ignore[assignment]
-    app.state.hmk.store.add_device("d1", "iPhone")
+    app.state.hmk.store.add_device("d1", "iPhone", "owner")
 
     with TestClient(app) as client:
         response = client.get("/api/snapshot/garage", headers={"Authorization": "Bearer d1"})
@@ -262,7 +262,7 @@ def test_a_door_without_a_camera_has_no_snapshot(garage_cfg):
 def test_a_silent_camera_is_a_bad_gateway(garage_cfg):
     app = create_app(garage_cfg)
     app.state.hmk.ha = FakeHa(image=None)  # type: ignore[assignment]
-    app.state.hmk.store.add_device("d1", "iPhone")
+    app.state.hmk.store.add_device("d1", "iPhone", "owner")
 
     with TestClient(app) as client:
         response = client.get("/api/snapshot/garage", headers={"Authorization": "Bearer d1"})

@@ -308,10 +308,11 @@ def test_people_group_devices_and_set_a_role_once(cfg):
             "/api/pair", json={"code": hmk.pair_code, "name": "Pappas iPhone"}).json()["device_token"]}
         client.post("/api/register", headers=owner, json={"apns_token": "", "person": "Pappa"})
 
-        # Two devices for Elsa, from two nameless invitations.
+        # Ägaren kopplar båda telefonerna till samma person med namngivna inbjudningar.
         for name in ("Elsas iPhone", "Elsas iPad"):
             invite = client.post("/api/invites", headers=owner,
-                                 json={"role": "user", "expires_at": time.time() + 3600}).json()
+                                 json={"name": "Elsa", "role": "user",
+                                       "expires_at": time.time() + 3600}).json()
             token = client.post("/api/pair",
                                 json={"code": invite["code"], "name": name}).json()["device_token"]
             client.post("/api/register", headers={"Authorization": f"Bearer {token}"},
@@ -347,7 +348,8 @@ def test_re_pairing_the_same_phone_replaces_its_old_row(cfg):
 
         # The same phone pairs again (a reinstall, a re-connect).
         invite = client.post("/api/invites", headers=owner,
-                             json={"role": "user", "expires_at": time.time() + 3600}).json()
+                             json={"name": "Pappa", "role": "user",
+                                   "expires_at": time.time() + 3600}).json()
         again = {"Authorization": "Bearer " + client.post(
             "/api/pair", json={"code": invite["code"], "name": "Pappas iPhone"}).json()["device_token"]}
         client.post("/api/register", headers=again,

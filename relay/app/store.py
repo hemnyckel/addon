@@ -271,7 +271,8 @@ class Store:
                 avatar_updated REAL,
                 -- A person created without a device or a life: a name and a
                 -- fingerprint still make them a person in Personer.
-                visible INTEGER NOT NULL DEFAULT 0
+                visible INTEGER NOT NULL DEFAULT 0,
+                garage_doors TEXT NOT NULL DEFAULT '[]'
             );
             -- A guest's life, whether or not they ever pair a phone: doors,
             -- window and end date. The person is the key, so "Margareta" is one
@@ -293,6 +294,10 @@ class Store:
         if "visible" not in person_columns:
             self._db.execute(
                 "ALTER TABLE people ADD COLUMN visible INTEGER NOT NULL DEFAULT 0"
+            )
+        if "garage_doors" not in person_columns:
+            self._db.execute(
+                "ALTER TABLE people ADD COLUMN garage_doors TEXT NOT NULL DEFAULT '[]'"
             )
         # Migration for databases created before apns_env existed.
         columns = {row["name"] for row in self._db.execute("PRAGMA table_info(devices)")}
@@ -415,6 +420,22 @@ class Store:
 
     def person_by_name(self, name: str) -> sqlite3.Row | None:
         return self._db.execute("SELECT * FROM people WHERE name = ?", (name,)).fetchone()
+
+    def garage_doors(self, person: str | None) -> set[str]:
+        row = self.person_by_name(person) if person else None
+        return set(_json_list(row["garage_doors"])) if row is not None else set()
+
+    def set_garage_access(self, person: str, door: str, allowed: bool) -> None:
+        doors = self.garage_doors(person)
+        if allowed:
+            doors.add(door)
+        else:
+            doors.discard(door)
+        self._db.execute(
+            "UPDATE people SET garage_doors = ? WHERE name = ?",
+            (json.dumps(sorted(doors)), person),
+        )
+        self._db.commit()
 
     def ensure_person(self, name: str) -> None:
         """Give a name an identity now; used when a slot-only person is invited."""
@@ -555,8 +576,9 @@ class Store:
             return
         duplicates = self._db.execute(
             "SELECT id, role FROM devices "
-            "WHERE id != ? AND name = ? AND device_model = ? AND person = ?",
-            (device_id, row["name"], row["device_model"], row["person"]),
+            "WHERE id != ? AND name = ? AND device_model = ? AND person = ? "
+            "AND (role = 'guest') = (? = 'guest')",
+            (device_id, row["name"], row["device_model"], row["person"], row["role"]),
         ).fetchall()
         if not duplicates:
             return
@@ -1295,7 +1317,8 @@ class Store:
 
     def events(self, *, since: float | None = None, before: float | None = None,
                door: str | None = None, person: str | None = None,
-               limit: int = EVENTS_MAX) -> list[dict[str, Any]]:
+               limit: int = EVENTS_MAX,
+               exclude_doors: tuple[str, ...] = ()) -> list[dict[str, Any]]:
         """The newest matching events, oldest first for display.
 
         The window is taken from the *newest* end: when more rows match than
@@ -1320,6 +1343,10 @@ class Store:
         if door:
             where.append("door = ?")
             args.append(door)
+        if exclude_doors:
+            placeholders = ", ".join("?" for _ in exclude_doors)
+            where.append(f"door NOT IN ({placeholders})")
+            args.extend(exclude_doors)
         if person:
             where.append("person = ?")
             args.append(person)

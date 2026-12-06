@@ -872,7 +872,8 @@ class State:
         self.mqtt.publish_state()
         if mapped.get("person"):
             self.mqtt.refresh(mapped["person"])
-        if broadcast:
+        door = self.cfg.door(mapped["door"])
+        if broadcast and not (door and door.is_garage):
             await self.broadcast(mapped)
         await self.notify(mapped, previous=previous)
         await self.update_live_activity(mapped)
@@ -940,6 +941,20 @@ class State:
             self._last_unlock[ev["door"]] = ev["ts"]
 
     # -- push ----------------------------------------------------------------
+    def can_access_door(self, device: dict[str, Any], door: Door) -> bool:
+        role = device.get("role")
+        if door.is_garage:
+            if role == "owner":
+                return True
+            if role == "guest" and (device.get("expires") is None or _guest_expired(device)):
+                return False
+            return door.id in self.store.garage_doors(device.get("person"))
+        return role != "guest" or door.id in (_device_doors(device) or [])
+
+    def device_can_access_garage(self, device_id: str, door: Door) -> bool:
+        device = self.store.device(device_id)
+        return device is not None and self.can_access_door(dict(device), door)
+
     def _payload(self, ev: dict[str, Any], door: Door) -> dict[str, Any]:
         # `aps.alert` is the fallback for a phone whose Notification Service
         # Extension does not run: Swedish, chosen here. The `event` alongside it
@@ -1007,6 +1022,8 @@ class State:
 
         async def deliver(device: Any) -> None:
             async with self._send_sem:
+                if door.is_garage and not self.device_can_access_garage(device["id"], door):
+                    return
                 result = await self.apns.send(
                     device["apns_token"],
                     payload,
@@ -1082,6 +1099,8 @@ class State:
         for device in self.store.devices():
             if device["role"] == "guest":
                 continue  # no push-driven Live Activity for guests
+            if door.is_garage and not self.can_access_door(dict(device), door):
+                continue
             # An unlock cancels any pending "lingering locked" end.
             self._cancel_live_end(device["id"], door.id)
             row = existing.get(device["id"])
@@ -1168,6 +1187,15 @@ class State:
             self.store.drop_live_activity(row["device"], door.id)
         await self._send_live(sends)
 
+    async def end_revoked_garage_activities(self, door: Door) -> None:
+        content = live.content_state(locked=True, since=time.time())
+        content["garagePosition"] = "unknown"
+        for row in self.store.live_activities(door.id):
+            device_id = row["device"]
+            if not self.device_can_access_garage(device_id, door):
+                self._cancel_live_end(device_id, door.id)
+                await self._end_live_for_device(device_id, door, content)
+
     def _live_send(self, device_id: str, door: Door | None, token: str, payload: dict[str, Any],
                    *, push_type: str, priority: int, ttl: int,
                    kind: str = "door") -> dict[str, Any]:
@@ -1183,6 +1211,10 @@ class State:
 
         async def one(send: dict[str, Any]) -> None:
             async with self._send_sem:
+                door = self.cfg.door(send["door"]) if send["door"] else None
+                if (door and door.is_garage and send["push_type"] != "end"
+                        and not self.device_can_access_garage(send["device"], door)):
+                    return
                 result = await self.apns.send(
                     # The HTTP push type of every Live Activity push is
                     # "liveactivity"; the start/update/end distinction lives in
@@ -1420,6 +1452,7 @@ class State:
         for door in self.cfg.doors:
             if not door.is_garage:
                 continue
+            await self.end_revoked_garage_activities(door)
             minutes = self._open_alert_minutes(door)
             if minutes <= 0:
                 continue
@@ -1519,6 +1552,8 @@ class State:
 
         async def deliver(device: Any) -> None:
             async with self._send_sem:
+                if not self.device_can_access_garage(device["id"], door):
+                    return
                 result = await self.apns.send(
                     device["apns_token"], payload,
                     env=normalize_env(device["apns_env"] or self.cfg.apns_env),
@@ -1941,6 +1976,15 @@ class State:
             return {"ok": False, "confirmed": False, "detail": "not moving"}
         if action == "pulse" and (before["open"] is not None or before["moving"] is True):
             return {"ok": False, "confirmed": False, "detail": "not between"}
+
+        if device is not None and device.get("id"):
+            # Läs om behörigheten efter väntan på kommandolåset och givarna.
+            current = self.store.device(device["id"])
+            if current is None or not self.can_access_door(dict(current), door):
+                raise HTTPException(403, "not your door")
+            device = dict(current)
+            if not _schedule_ok(device, time.time()):
+                raise HTTPException(403, "outside the guest's hours")
 
         if device is not None and event_action is not None:
             # The end-of-travel event lands a moment later; credit it to whoever
@@ -2513,6 +2557,7 @@ def _rewrite_playlist(text: str, token: str, absolute_prefix: str = "") -> str:
 def create_app(cfg: Config | None = None) -> FastAPI:
     cfg = cfg or load_config()
     state = State(cfg)
+    camera_sessions: dict[str, str] = {}
 
     async def require_device(authorization: str = Header(default="")) -> dict:
         token = authorization.removeprefix("Bearer ").strip()
@@ -2618,10 +2663,16 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     @api.post("/register")
     async def register(payload: dict[str, Any], device: dict = Depends(require_device)) -> dict[str, Any]:
+        person = str(payload.get("person") or "").strip() or None
+        if (person and person != device.get("person") and device.get("role") != "owner"
+                and (device.get("role") == "guest" or state.store.person_by_name(person) is not None)):
+            # Befintliga identiteter ansluts med en namngiven ägarinbjudan.
+            # Telefonens visningsnamn ger aldrig tillgång till någon annans port.
+            person = None
         state.store.set_apns(
             device["id"],
             str(payload.get("apns_token") or ""),
-            payload.get("person"),
+            person,
             payload.get("prefs") or {},
             normalize_env(payload.get("apns_env") or cfg.apns_env),
         )
@@ -2706,20 +2757,21 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         # A guest sees no history at all.
         if device.get("role") == "guest":
             return {"events": []}
+        excluded = tuple(d.id for d in cfg.doors
+                         if d.is_garage and not state.can_access_door(device, d))
         return {"events": state.store.events(
-            since=since, before=before, door=door, person=person, limit=limit
+            since=since, before=before, door=door, person=person, limit=limit,
+            exclude_doors=excluded,
         )}
 
     @api.get("/state")
     async def door_states(device: dict = Depends(require_device)) -> dict[str, Any]:
-        doors = [await state.door_state(d) for d in cfg.doors]
+        doors = [await state.door_state(d) for d in cfg.doors if state.can_access_door(device, d)]
         role = device.get("role", "user")
         presence: dict[str, Any] = {}
         schedule = None
         if role == "guest":
-            # Only their doors, and never who is home.
-            allowed = _device_doors(device) or []
-            doors = [d for d in doors if d["id"] in allowed]
+            # Gäster ser aldrig vilka som är hemma.
             schedule = {
                 "days": [int(d) for d in _json_list(device.get("days")) if str(d).isdigit()],
                 "from": device.get("from_time"),
@@ -2926,7 +2978,30 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                 {"id": p["id"], "name": p["name"], "role": p["role"], "avatar": p["avatar"]}
                 for p in people
             ]
+        else:
+            for entry in people:
+                grants = state.store.garage_doors(entry["name"])
+                entry["garage_doors"] = [d.id for d in cfg.doors
+                                         if d.is_garage and (entry["role"] == "owner" or d.id in grants)]
         return {"people": people}
+
+    @api.put("/people/{person}/garage/{door_id}")
+    async def set_person_garage_access(person: str, door_id: str, payload: dict[str, Any],
+                                       _: dict = Depends(require_owner)) -> dict[str, Any]:
+        identity = person_or_404(person)
+        door = cfg.door(door_id)
+        if door is None or not door.is_garage:
+            raise HTTPException(404, "unknown garage")
+        allowed = payload.get("allowed")
+        if not isinstance(allowed, bool):
+            raise HTTPException(400, "allowed must be a boolean")
+        name = str(identity["name"])
+        if state.store.owner_devices(name):
+            raise HTTPException(409, "an owner always has garage access")
+        state.store.set_garage_access(name, door.id, allowed)
+        if not allowed:
+            await state.end_revoked_garage_activities(door)
+        return {"ok": True}
 
     @api.get("/people/{person}/avatar")
     async def get_person_avatar(person: str, request: Request,
@@ -3040,9 +3115,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         name = str(payload.get("name") or "").strip() or person
         if name != person and state.store.person_exists(name):
             raise HTTPException(409, "a person with that name already exists")
-        doors = sorted({str(d) for d in (payload.get("doors") or [])
-                        if cfg.door(str(d)) is not None})
-        if not doors:
+        selected = {str(d) for d in (payload.get("doors") or [])}
+        doors = sorted(d.id for d in cfg.doors if d.lock_entity and d.id in selected)
+        if not doors and not state.store.garage_doors(person):
             raise HTTPException(400, "choose at least one door")
         days = sorted({int(d) for d in (payload.get("days") or [])
                        if str(d).isdigit() and 1 <= int(d) <= 7})
@@ -3143,12 +3218,14 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             raise HTTPException(400, "a name is required")
 
         doors: list[str] = []
+        garages: list[str] = []
         days: list[int] = []
         from_time = to_time = None
         if role == "guest":
-            doors = [str(d) for d in (payload.get("doors") or [])
-                     if cfg.door(str(d)) is not None]
-            if not doors:
+            selected = {str(d) for d in (payload.get("doors") or [])}
+            doors = [d.id for d in cfg.doors if d.lock_entity and d.id in selected]
+            garages = [d.id for d in cfg.doors if d.is_garage and d.id in selected]
+            if not doors and not garages:
                 raise HTTPException(400, "choose at least one door")
             days = sorted({int(d) for d in (payload.get("days") or [])
                            if str(d).isdigit() and 1 <= int(d) <= 7})
@@ -3167,15 +3244,13 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             raise HTTPException(400, "expires_at must be within the next five years")
 
         code = secrets.token_hex(3).upper()
-        # A guest is one identity: write the SAME code on each chosen door
-        # (all doors when the invitation named none), so the same digits work
-        # everywhere and nobody has to remember a per-door code.
+        # Samma kod på alla valda lås. Garageporten är enbart appåtkomst.
         guest_codes: list[dict[str, Any]] = []
         slots: dict[str, int] = {}
         failed_doors: list[str] = []
         if role == "guest":
             guest_code = _guest_code()
-            for door_id in doors or [d.id for d in cfg.doors]:
+            for door_id in doors:
                 try:
                     created = await state.create_lock_guest(
                         door_id, name, days, from_time, to_time, expires,
@@ -3205,9 +3280,14 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             state.store.set_guest_life(
                 name, doors, days, from_time, to_time, expires
             )
+            for garage in garages:
+                state.store.set_garage_access(name, garage, allowed=True)
             known_slots = dict(state.store.guest_slots(name))
             known_slots.update(slots)
             state.store.set_guest_slots(name, known_slots)
+        elif name and state.store.person_by_name(name) is None:
+            # Ägaren kan tilldela porten innan den inbjudna telefonen ansluter.
+            state.store.add_person(name)
         _LOGGER.info("Invite for %s (%s): %s", name, role, code)
         return {"code": code, "role": role, "expires_at": expires,
                 "doors": doors, "days": days, "guest_codes": guest_codes,
@@ -3672,9 +3752,11 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     async def action(payload: dict[str, Any],
                      device: dict = Depends(require_device)) -> dict[str, Any]:
         door_id = str(payload.get("door"))
+        door = cfg.door(door_id)
+        if door is not None and not state.can_access_door(device, door):
+            raise HTTPException(403, "not your door")
         if device.get("role") == "guest":
-            allowed = _device_doors(device) or []
-            if door_id not in allowed:
+            if door is None:
                 raise HTTPException(403, "not your door")
             if not _schedule_ok(device, time.time()):
                 raise HTTPException(403, "outside the guest's hours")
@@ -3688,10 +3770,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         door = cfg.door(door_id)
         if door is None:
             raise HTTPException(404, "unknown door")
-        if device.get("role") == "guest":
-            allowed = _device_doors(device) or []
-            if door_id not in allowed:
-                raise HTTPException(403, "not your door")
+        _check_camera_access(device, door)
         if not door.snapshot_entity:
             raise HTTPException(404, "no camera for this door")
         image = await state.ha.camera_image(door.snapshot_entity)
@@ -3716,12 +3795,17 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             raise HTTPException(403, "guest access has expired")
         return found
 
+    def _check_camera_access(device: dict[str, Any], door: Door) -> None:
+        if not state.can_access_door(device, door):
+            raise HTTPException(403, "not your door")
+        if door.is_garage and not _schedule_ok(device, time.time()):
+            raise HTTPException(403, "outside the guest's hours")
+
     def _camera_door(door_id: str, device: dict[str, Any]) -> Door:
         door = cfg.door(door_id)
         if door is None:
             raise HTTPException(404, "unknown door")
-        if device.get("role") == "guest" and door_id not in (_device_doors(device) or []):
-            raise HTTPException(403, "not your door")
+        _check_camera_access(device, door)
         if not door.snapshot_entity:
             raise HTTPException(404, "no camera for this door")
         return door
@@ -3733,9 +3817,14 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         device = _device_for_camera(token or authorization)
         door = _camera_door(door_id, device)
         url = await state.ha.camera_stream_url(door.snapshot_entity)
-        if not url:
+        if not url or not url.startswith("/api/hls/"):
             raise HTTPException(502, "the camera has no stream")
-        return {"path": f"/api/camera/{door.id}/hls/{url.removeprefix('/api/hls/')}",
+        path = url.removeprefix("/api/hls/")
+        session, separator, _ = path.partition("/")
+        if not separator or not session:
+            raise HTTPException(502, "the camera has no stream")
+        camera_sessions[door.id] = session
+        return {"path": f"/api/camera/{door.id}/hls/{path}",
                 "source": "homeassistant"}
 
     @api.get("/camera/{door_id}/hls/{path:path}")
@@ -3753,6 +3842,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         _camera_door(door_id, device)
         if ".." in path or not re.fullmatch(r"[A-Za-z0-9._/-]+", path):
             raise HTTPException(400, "bad path")
+        if path.partition("/")[0] != camera_sessions.get(door_id):
+            raise HTTPException(403, "not this camera's stream")
         hls_params = {k: v for k, v in request.query_params.items()
                       if k.startswith("_HLS_")}
         result = await state.ha.hls(path, hls_params or None)
@@ -3805,6 +3896,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         door = cfg.door(door_id)
         if door is None:
             raise HTTPException(400, "unknown door")
+        if door.is_garage and not state.can_access_door(device, door):
+            raise HTTPException(403, "not your door")
         token = str(payload.get("apns_token") or "")
         state.store.set_live_activity(device["id"], door_id, token)
         if door.is_garage and token and door.closed_contact and door.open_contact:
