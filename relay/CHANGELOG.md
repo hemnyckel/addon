@@ -1,5 +1,12 @@
 # Ändringar
 
+## 0.10.47
+
+- Hemnyckels Energi-flik kan läsa fasström och toppar från elmätarens tre
+  Home Assistant-sensorer. Visa aktuell huvudsäkring och ett eget mål per fas.
+  Aktiveras genom att ange tre sensor-id:n i L1, L2, L3-ordning; gäster får
+  varken livevärden eller historik.
+
 ## 0.10.46
 
 - Ägare får en garageavisering när en ändlägesgivare förblir otillgänglig,

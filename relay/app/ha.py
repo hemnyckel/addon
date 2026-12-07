@@ -282,12 +282,13 @@ class HaClient:
         details = await self.entity_details(entity_id)
         return details.get("state") if details is not None else None
 
-    async def entity_details(self, entity_id: str) -> dict[str, Any] | None:
+    async def entity_details(self, entity_id: str, *, timeout: float = 15) -> dict[str, Any] | None:
         if self._http is None:
             return None
         resp = await self._http.get(
             f"/api/states/{entity_id}",
             headers={"Authorization": f"Bearer {self._cfg.ha_token}"},
+            timeout=timeout,
         )
         if resp.status_code != 200:
             return None

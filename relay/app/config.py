@@ -7,6 +7,7 @@ development with no Home Assistant and no APNs key.
 from __future__ import annotations
 
 import json
+import re
 import os
 from dataclasses import dataclass, field
 from typing import Any
@@ -85,6 +86,10 @@ class Config:
     price_divisor: float = 100.0
     energy_currency: str = "SEK"
     energy_attributes_type: str = "HemnyckelEnergyAttributes"
+    phase_current_entities: list[str] = field(default_factory=list)
+    phase_main_fuse_amps: int = 25
+    phase_goal_amps: int = 20
+    phase_current_estimated: bool = False
     # Wi-Fi as a second opinion on "at home": the phones' own network readings,
     # read from Home Assistant (a router's device_tracker, or the companion
     # app's SSID/BSSID sensors). It can only ever *add* a home - a Wi-Fi that
@@ -115,6 +120,13 @@ class Config:
     proximity_require_home: bool = True
     proximity_require_presence: bool = False
     proximity_cache_seconds: float = 12 * 3600
+
+    @property
+    def phase_meter_configured(self) -> bool:
+        entities = self.phase_current_entities
+        return (len(entities) == len(set(entities)) == 3
+                and all(re.fullmatch(r"sensor\.[a-z0-9_]+", item) for item in entities)
+                and 0 < self.phase_goal_amps < self.phase_main_fuse_amps <= 250)
 
     @property
     def apns_configured(self) -> bool:
@@ -272,6 +284,10 @@ def load_config() -> Config:
         energy_attributes_type=pick(
             "HEMNYCKEL_ENERGY_ATTRIBUTES_TYPE", "energy_attributes_type", "HemnyckelEnergyAttributes"
         ),
+        phase_current_entities=_csv(pick("HEMNYCKEL_PHASE_CURRENT_ENTITIES", "phase_current_entities")),
+        phase_main_fuse_amps=_int(pick("HEMNYCKEL_PHASE_MAIN_FUSE_AMPS", "phase_main_fuse_amps", "25"), 25),
+        phase_goal_amps=_int(pick("HEMNYCKEL_PHASE_GOAL_AMPS", "phase_goal_amps", "20"), 20),
+        phase_current_estimated=_bool(pick("HEMNYCKEL_PHASE_CURRENT_ESTIMATED", "phase_current_estimated", "false")),
         wifi_enabled=_bool(pick("HEMNYCKEL_WIFI_ENABLED", "wifi_enabled", "true")),
         home_ssids=_csv(pick("HEMNYCKEL_HOME_SSIDS", "home_ssids", "")),
         home_bssids=_csv(pick("HEMNYCKEL_HOME_BSSIDS", "home_bssids", "")),

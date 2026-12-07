@@ -758,6 +758,26 @@ down on its own, and ends when it closes — so a 02:00 window lights the Lock
 Screen without a sound. Both honour the per-device `prefs.energy` object
 (`{ "morning": true, "live": true }`); a guest gets neither.
 
+## Fasström
+
+`GET /api/energy/phases` ger `enabled`, `at` (epochsekunder), `amps` i
+L1/L2/L3-ordning, `main_fuse`, `goal` och `estimated`. `null` betyder saknad
+avläsning. Utan konfigurerade givare returneras endast `enabled: false`.
+
+`GET /api/energy/phases/history?window=15m|24h|7d` ger `start`, `step` i sekunder
+och `series` med en rad per fas. Värdet i varje cell är intervallets registrerade
+maxvärde eller `null`. `15m` använder Recorder-historik (5 s/intervall);
+`24h` och `7d` använder avslutade Recorder-intervall om fem minuter respektive
+en timme. Data gäller hushållet; både livevärden och historik kräver
+parkopplad ägare eller familjemedlem.
+
+Ange `phase_current_entities` som tre kommaseparerade Home Assistant-sensorer
+i L1/L2/L3-ordning. Sensorerna ska rapportera ampere och vara inkluderade i
+Recorder, med `state_class: measurement` för 24 h och 7 dagar. Sätt
+`phase_current_estimated` om strömmen uppskattas, exempelvis från aktiv effekt
+delat med spänning. Huvudsäkring och jämförelsemål konfigureras med
+`phase_main_fuse_amps` respektive `phase_goal_amps`.
+
 ## Proximity unlock
 
 The door node hands the phone a signed, single-use offer over BLE. The phone

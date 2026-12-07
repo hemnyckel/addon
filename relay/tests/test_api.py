@@ -1168,6 +1168,34 @@ def test_energy_is_off_by_default(cfg):
         }
 
 
+def test_phase_meter_privacy_and_missing_readings(cfg):
+    from dataclasses import replace
+
+    entities = ["sensor.phase1", "sensor.phase2", "sensor.phase3"]
+    app = create_app(replace(cfg, phase_current_entities=entities))
+    with TestClient(app) as client:
+        hmk = app.state.hmk
+        hmk.store.add_device("family1", "Familjen", role="user")
+        hmk.store.add_device("guest1", "Gäst", role="guest")
+        family = {"Authorization": "Bearer family1"}
+        guest = {"Authorization": "Bearer guest1"}
+
+        async def sample(entity, *, timeout):
+            return {"state": ["0", "19.82", "unknown"][entities.index(entity)],
+                    "attributes": {"unit_of_measurement": "A"}}
+
+        hmk.ha.entity_details = sample
+        assert client.get("/api/energy/phases").status_code == 401
+        assert client.get("/api/energy/phases", headers=guest).status_code == 403
+        assert client.get("/api/energy/phases/history?window=7d", headers=guest).status_code == 403
+        response = client.get("/api/energy/phases", headers=family)
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json()["amps"] == [0, 19.82, None]
+        assert response.json()["main_fuse"] == 25
+        assert response.json()["goal"] == 20
+        assert client.get("/api/energy/phases/history?window=month", headers=family).status_code == 422
+
+
 def test_energy_plan_and_live_token_kinds(cfg):
     from dataclasses import replace
 

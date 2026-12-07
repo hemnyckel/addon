@@ -34,6 +34,7 @@ from .config import Config, Door, load_config, normalize_env
 from .events import _to_epoch, from_ha, garage_arrival, garage_departure
 from .ha import HaClient
 from .mqtt import MqttBridge
+from .phases import PhaseMeter, PhaseWindow
 from .store import EVENTS_MAX, Store
 from .warm import StreamWarmer
 from .wifi import HomeWifi
@@ -592,6 +593,7 @@ class State:
         # first retained document says "ha": false. The HA connection coming up
         # is the moment that becomes untrue, and this republishes the facts.
         self.ha = HaClient(cfg, self.on_ha_event, on_connected=self.on_ha_connected)
+        self.phase_meter = PhaseMeter(cfg, self.ha)
         # Håller en tittad kameraström varm en stund efter sista blicken.
         self.warmer = StreamWarmer(self)
         # Who owns which Wi-Fi entity in Home Assistant, rebuilt when the
@@ -3013,6 +3015,26 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         if plan is None:
             return {"enabled": True, "available": False}
         return {"enabled": True, **plan}
+
+    @api.get("/energy/phases")
+    async def phase_currents(response: Response, device: dict = Depends(require_device)) -> dict[str, Any]:
+        if device.get("role") == "guest":
+            raise HTTPException(403, "Household members only")
+        response.headers["Cache-Control"] = "no-store"
+        return await state.phase_meter.live()
+
+    @api.get("/energy/phases/history")
+    async def phase_history(window: PhaseWindow, response: Response,
+                            device: dict = Depends(require_device)) -> dict[str, Any]:
+        if device.get("role") == "guest":
+            raise HTTPException(403, "Household members only")
+        if not cfg.phase_meter_configured:
+            raise HTTPException(404, "Phase meter not configured")
+        history = await state.phase_meter.history(window)
+        if history is None:
+            raise HTTPException(503, "Phase history unavailable")
+        response.headers["Cache-Control"] = "no-store"
+        return history
 
     @api.post("/energy/window")
     async def set_energy_window(payload: dict[str, Any],
