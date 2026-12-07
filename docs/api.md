@@ -798,9 +798,15 @@ avläsningen med `PUT /api/energy/machines/auto` (`{"enabled":true}`).
 
 Ägaren använder `PUT /api/energy/machines/catalog/{id}` för att lägga till
 eller redigera (`title`, `minutes`, `phase_count` eller `null`, `portable`,
-`archived`). Nya id:n är `custom_` följt av ett UUID som 32 gemena hextecken.
+`archived`). Med `phase_assignment_editable` i översikten stöds även
+`connected_phases`: en lista med unika husfasindex (0 för L1, 1 för L2,
+2 för L3), eller `null` för okänd anslutning. När listan anges ska
+`phase_count`, om det är känt, stämma med listans längd. Portabla maskiner
+har inget fast fasval. `observed_phases` kommer från mätningarna; om en
+inlärd profil avviker från angiven anslutning visas inga start- eller
+fasflyttsråd. Nya id:n är `custom_` följt av ett UUID som 32 gemena hextecken.
 Arkivering döljer startvalet, men samma id och namn kan fortfarande visas i
-historiken. Det angivna antalet faser är skilt från `observed_phases`.
+historiken.
 
 Med `wall_connector_entity_prefix: tesla_wall_connector` läses laddboxens
 `vehicle_connected` och `contactor_closed` från binära givare, samt `total_power`

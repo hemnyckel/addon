@@ -183,7 +183,9 @@ class Store:
                 minutes INTEGER NOT NULL,
                 phase_count INTEGER,
                 portable INTEGER NOT NULL,
-                archived INTEGER NOT NULL
+                archived INTEGER NOT NULL,
+                connected_phases TEXT,
+                phase_changed_at REAL
             );
             CREATE TABLE IF NOT EXISTS machine_samples (
                 at INTEGER PRIMARY KEY,
@@ -328,6 +330,11 @@ class Store:
         sample_columns = {row["name"] for row in self._db.execute("PRAGMA table_info(machine_samples)")}
         if "ev_watts" not in sample_columns:
             self._db.execute("ALTER TABLE machine_samples ADD COLUMN ev_watts REAL")
+        catalog_columns = {row["name"] for row in self._db.execute("PRAGMA table_info(machine_catalog)")}
+        if "connected_phases" not in catalog_columns:
+            self._db.execute("ALTER TABLE machine_catalog ADD COLUMN connected_phases TEXT")
+        if "phase_changed_at" not in catalog_columns:
+            self._db.execute("ALTER TABLE machine_catalog ADD COLUMN phase_changed_at REAL")
         if "apns_env" not in columns:
             self._db.execute(
                 "ALTER TABLE devices ADD COLUMN apns_env TEXT NOT NULL DEFAULT 'production'"
@@ -383,16 +390,24 @@ class Store:
         self._db.commit()
 
     def machine_catalog(self) -> list[dict]:
-        return [dict(row) for row in self._db.execute("SELECT * FROM machine_catalog ORDER BY rowid")]
+        entries = [dict(row) for row in self._db.execute("SELECT * FROM machine_catalog ORDER BY rowid")]
+        for entry in entries:
+            if entry["connected_phases"] is not None:
+                entry["connected_phases"] = tuple(json.loads(entry["connected_phases"]))
+        return entries
 
     def save_machine(self, appliance: dict) -> None:
+        phases = appliance["connected_phases"]
         self._db.execute(
-            """INSERT INTO machine_catalog (id,title,symbol,minutes,phase_count,portable,archived)
-               VALUES (:id,:title,:symbol,:minutes,:phase_count,:portable,:archived)
+            """INSERT INTO machine_catalog
+                   (id,title,symbol,minutes,phase_count,portable,archived,connected_phases,phase_changed_at)
+               VALUES
+                   (:id,:title,:symbol,:minutes,:phase_count,:portable,:archived,:connected_phases,:phase_changed_at)
                ON CONFLICT(id) DO UPDATE SET title=excluded.title, symbol=excluded.symbol,
-                   minutes=excluded.minutes, phase_count=excluded.phase_count,
-                   portable=excluded.portable, archived=excluded.archived""",
-            appliance,
+                    minutes=excluded.minutes, phase_count=excluded.phase_count,
+                    portable=excluded.portable, archived=excluded.archived,
+                    connected_phases=excluded.connected_phases, phase_changed_at=excluded.phase_changed_at""",
+            appliance | {"connected_phases": json.dumps(phases) if phases is not None else None},
         )
         self._db.commit()
 

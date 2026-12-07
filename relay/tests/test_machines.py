@@ -1,11 +1,15 @@
 import asyncio
+import sqlite3
 import time
 import uuid
+from contextlib import closing
+from dataclasses import replace
+
 from fastapi.testclient import TestClient
 
 from app.config import Config
-from app.main import create_app
 from app.machines import APPLIANCES, MachineLab, _analyse, _profile
+from app.main import create_app
 from app.store import Store
 from app.wall_connector import _status
 
@@ -33,6 +37,40 @@ def test_delayed_heat_and_replay_use_matched_readings():
     assert _profile(APPLIANCES["dryer"], runs[:2], [4, 14, 3], 20)["status"] == "learning"
     assert _profile(APPLIANCES["dryer"], runs, [4, None, 3], 20)["status"] == "offline"
     assert _analyse(rows[:30], 1000, 1300, 20)["quality"] == "missing"
+
+
+def test_recorded_phase_does_not_replace_observation_and_new_wiring_needs_new_runs(tmp_path):
+    dryer = APPLIANCES["dryer"]
+    lab = MachineLab(Config(), None, Store(tmp_path), None)
+    analysis = _analyse(samples(), 1000, 1300, 20)
+    runs = [{"analysis": analysis, "active": False, "start": at} for at in (4000, 2500, 1000)]
+    amps = [4, 14, 3]
+    profile = _profile(replace(dryer, phase_count=1, connected_phases=(0,)), runs, amps, 20)
+    assert profile["connected_phases"] == (0,) and profile["observed_phases"] == (1,)
+    assert profile["status"] == "phase_mismatch"
+    assert profile["allowance"] is None and profile["replay"] is None
+
+    lab.save_appliance(replace(dryer, phase_count=1, connected_phases=(1,)), 5000)
+    match = _profile(lab.catalog()["dryer"], runs, amps, 20)
+    assert match["used"] == 3 and match["replay"] is not None
+    lab.save_appliance(replace(dryer, phase_count=1, connected_phases=(2,)), 6000)
+    reloaded = MachineLab(Config(), None, Store(tmp_path), None).catalog()["dryer"]
+    new = _profile(reloaded, runs, amps, 20)
+    assert new["connected_phases"] == (2,) and new["observations"] == 3
+    assert new["used"] == 0 and new["replay"] is None
+
+
+def test_existing_catalog_migrates_without_assuming_connected_phases(tmp_path):
+    with closing(sqlite3.connect(tmp_path / "hemnyckel.db")) as db:
+        db.executescript("""
+            CREATE TABLE machine_catalog (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, symbol TEXT NOT NULL, minutes INTEGER NOT NULL,
+                phase_count INTEGER, portable INTEGER NOT NULL, archived INTEGER NOT NULL
+            );
+            INSERT INTO machine_catalog VALUES ('hob', 'Vår häll', 'cooktop', 60, 2, 0, 0);
+        """)
+    hob = MachineLab(Config(), None, Store(tmp_path), None).catalog()["hob"]
+    assert hob.title == "Vår häll" and hob.phase_count == 2 and hob.connected_phases is None
 
 
 def test_multiphase_requires_evidence_on_each_phase_and_never_replays_one_leg():
@@ -190,17 +228,27 @@ def test_owner_catalog_edits_preserve_family_history_and_hide_archived_entries(t
         assert client.put(path + "/ev-auto", headers=user, json={"enabled": True}).status_code == 403
         assert client.put(path + "/ev-auto", headers=owner, json={"enabled": True}).status_code == 200
         default = client.get(path, headers=user).json()
+        assert default["phase_assignment_editable"]
         ev = next(item for item in default["appliances"] if item["id"] == "ev")
         assert default["wall_connector"]["status"] == "unknown" and ev["phase_count"] == 3
         identifier = "custom_" + uuid.uuid4().hex
         uri = path + "/catalog/" + identifier
-        entry = {"title": "Dammsugare – kök", "minutes": 30, "phase_count": 1}
+        entry = {"title": "Köksapparat", "minutes": 30, "phase_count": 2}
         assert client.put(uri, headers=user, json=entry).status_code == 403
-        assert client.put(uri, headers=owner, json=entry).status_code == 200
+        for invalid in ([0], [1, 1], [1, 3], [1, True]):
+            payload = entry | {"connected_phases": invalid}
+            assert client.put(uri, headers=owner, json=payload).status_code == 422
+        assert client.put(uri, headers=owner, json=entry | {"connected_phases": [2, 0]}).status_code == 200
+        portable = entry | {"connected_phases": [2, 0], "portable": True}
+        assert client.put(uri, headers=owner, json=portable).status_code == 422
         mark = {"id": str(uuid.uuid4()), "machine": identifier, "start": time.time() - 150}
         assert client.post(path, headers=user, json=mark).status_code == 200
         assert client.put(uri, headers=owner, json=entry | {"archived": True}).status_code == 200
         board = client.get(path, headers=user).json()
-        assert any(p["id"] == identifier and p["archived"] for p in board["appliances"])
+        profile = next(p for p in board["appliances"] if p["id"] == identifier)
+        assert profile["archived"] and profile["connected_phases"] == [0, 2]
         assert board["runs"][0]["machine"] == identifier
         assert client.post(path, headers=user, json=mark | {"id": str(uuid.uuid4())}).status_code == 422
+        assert client.put(uri, headers=owner, json=entry | {"connected_phases": None}).status_code == 200
+        board = client.get(path, headers=user).json()
+        assert next(p for p in board["appliances"] if p["id"] == identifier)["connected_phases"] is None

@@ -8,7 +8,7 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from statistics import median
 from typing import Any
 
@@ -38,6 +38,8 @@ class Appliance:
     phase_count: int | None = None
     portable: bool = False
     archived: bool = False
+    connected_phases: tuple[int, ...] | None = None
+    phase_changed_at: float | None = None
 
 
 APPLIANCES = {
@@ -126,7 +128,12 @@ def _phase_signature(deltas: list[float]) -> tuple[int, ...]:
 
 
 def _profile(appliance: Appliance, runs: list[dict], amps: list[float | None], goal: int) -> dict:
-    usable = [r["analysis"] for r in runs if r["analysis"] and r["analysis"]["quality"] == "usable"][:12]
+    changed_at = appliance.phase_changed_at
+    usable = [
+        r["analysis"] for r in runs
+        if (changed_at is None or r["start"] >= changed_at)
+        and r["analysis"] and r["analysis"]["quality"] == "usable"
+    ][:12]
     groups: dict[tuple[int, ...], list[dict]] = {}
     seen = set()
     for measurement in usable:
@@ -138,10 +145,12 @@ def _profile(appliance: Appliance, runs: list[dict], amps: list[float | None], g
     comparable = sum(map(len, groups.values()))
     current = {
         **asdict(appliance),
-        "observations": len(runs), "used": len(similar), "phase": None, "typical": None, "observed_phases": [],
+        "observations": len(runs), "used": len(similar), "phase": None, "typical": None,
+        "observed_phases": [],
         "peak_after": None, "prediction": None, "allowance": None, "status": "learning", "replay": None,
         "watts": max((r["analysis"].get("watts") or 0 for r in runs if r["analysis"]), default=0) or None,
     }
+    current.pop("phase_changed_at")
     active = any(r["active"] for r in runs)
     if active:
         current["status"] = "marked"
@@ -151,6 +160,8 @@ def _profile(appliance: Appliance, runs: list[dict], amps: list[float | None], g
         return current
     typical = [round(median([x["delta"][p] for x in similar]), 2) for p in range(3)]
     phase = max(phases, key=typical.__getitem__)
+    if appliance.connected_phases is not None and appliance.connected_phases != phases:
+        return current | {"status": "phase_mismatch", "observed_phases": phases}
     for p in phases:
         peaks = [x["delta"][p] for x in similar]
         if max(peaks) > max(2.0, min(peaks) * 2.2):
@@ -168,13 +179,18 @@ def _profile(appliance: Appliance, runs: list[dict], amps: list[float | None], g
             and all(x["single_phase"] and x["replays"] for x in similar)):
         options = [max(x["replays"][p]["peak"] for x in similar) for p in range(3)]
         counts = [sum(x["replays"][p]["samples_at_goal"] for x in similar) for p in range(3)]
-        target = min(range(3), key=lambda p: (counts[p], options[p]))
-        if target != phase and counts[target] <= counts[phase] and options[target] <= options[phase] - 0.5:
+        candidates = [
+            p for p in range(3)
+            if counts[p] <= counts[phase] and options[p] <= options[phase] - 0.5
+        ]
+        if candidates:
+            target = min(candidates, key=lambda p: (counts[p], options[p]))
             replay = {"phase": target, "before": options[phase], "after": options[target],
                       "runs": len(similar), "before_at_goal": counts[phase], "after_at_goal": counts[target]}
     return current | {
         "phase": phase, "typical": typical, "peak_after": round(median(x["peak_after"] for x in similar)),
-        "prediction": prediction, "allowance": cautious, "status": status, "replay": replay, "observed_phases": phases,
+        "prediction": prediction, "allowance": cautious, "status": status, "replay": replay,
+        "observed_phases": phases,
     }
 
 
@@ -250,6 +266,12 @@ class MachineLab:
         return self._catalog
 
     def save_appliance(self, appliance: Appliance, now: float) -> None:
+        if previous := self._catalog.get(appliance.id):
+            changed_at = previous.phase_changed_at
+            if previous.connected_phases and appliance.connected_phases != previous.connected_phases:
+                # Behåll historiken, men bygg nästa profil från den nya anslutningen.
+                changed_at = now
+            appliance = replace(appliance, phase_changed_at=changed_at)
         self.store.save_machine(asdict(appliance))
         self._catalog[appliance.id] = appliance
         if appliance.id == "dishwasher" and appliance.archived:
@@ -279,9 +301,12 @@ class MachineLab:
                      self.cfg.phase_goal_amps)
             for item in self.catalog().values()
         ]
-        return {"enabled": True, "auto_available": self.auto_available, "auto": self.auto, "catalog_editable": True,
-                "alert": self.alert_enabled(device), "appliances": appliances, "runs": runs,
-                "wall_connector": charger, "ev_auto_available": self.ev_auto_available, "ev_auto": self.ev_auto}
+        return {
+            "enabled": True, "auto_available": self.auto_available, "auto": self.auto,
+            "catalog_editable": True, "phase_assignment_editable": True,
+            "alert": self.alert_enabled(device), "appliances": appliances, "runs": runs,
+            "wall_connector": charger, "ev_auto_available": self.ev_auto_available, "ev_auto": self.ev_auto,
+        }
 
     async def _dishwasher_watts(self, enabled: bool) -> float | None:
         if enabled:

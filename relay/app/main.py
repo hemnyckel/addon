@@ -27,14 +27,14 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from httpx import HTTPError
-from pydantic import BaseModel, Field, FiniteFloat, StrictBool
+from pydantic import BaseModel, Field, FiniteFloat, StrictBool, StrictInt
 
 from . import __version__, avatar, energy, live, proximity, waste
 from .apns import ApnsClient
 from .config import Config, Door, load_config, normalize_env
 from .events import _to_epoch, from_ha, garage_arrival, garage_departure
 from .ha import HaClient
-from .machines import Appliance, MachineLab, MAX_MACHINES, MAX_WINDOW_MINUTES
+from .machines import MAX_MACHINES, MAX_WINDOW_MINUTES, Appliance, MachineLab
 from .mqtt import MqttBridge
 from .phases import PhaseMeter, PhaseWindow
 from .store import EVENTS_MAX, Store
@@ -64,6 +64,7 @@ class MachineEntry(BaseModel):
     title: str = Field(max_length=48)
     minutes: int = Field(ge=1, le=MAX_WINDOW_MINUTES)
     phase_count: int | None = Field(default=None, ge=1, le=3)
+    connected_phases: list[StrictInt] | None = Field(default=None, min_length=1, max_length=3)
     portable: StrictBool = False
     archived: StrictBool = False
 
@@ -2916,7 +2917,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return {"ok": True}
 
     @api.put("/energy/machines/catalog/{identifier}")
-    async def save_machine_entry(identifier: str, entry: MachineEntry, device: dict = Depends(machine_member)) -> dict:
+    async def save_machine_entry(
+        identifier: str, entry: MachineEntry, device: dict = Depends(machine_member),
+    ) -> dict:
         if device.get("role") != "owner":
             raise HTTPException(403, "Owner only")
         catalog = state.machine_lab.catalog()
@@ -2928,11 +2931,26 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         title = " ".join(entry.title.split())
         if not title or any(not char.isprintable() for char in title):
             raise HTTPException(422, "Invalid machine name")
-        if any(identifier != item.id and title.casefold() == item.title.casefold() for item in catalog.values()):
+        if any(
+            identifier != item.id and title.casefold() == item.title.casefold() for item in catalog.values()
+        ):
             raise HTTPException(409, "Machine name is already in use")
+        phases = entry.connected_phases
+        if "connected_phases" not in entry.model_fields_set and not entry.portable and existing:
+            # Äldre appbyggen kan redigera maskinen utan att skriva över fasvalet.
+            connected_phases = existing.connected_phases
+        else:
+            connected_phases = tuple(sorted(phases)) if phases is not None else None
+        if phases is not None and (
+            entry.portable or len(set(phases)) != len(phases) or any(p not in (0, 1, 2) for p in phases)
+            or entry.phase_count not in (None, len(phases))
+        ):
+            raise HTTPException(422, "Invalid connected phases")
+        phase_count = len(connected_phases) if connected_phases else entry.phase_count
         state.machine_lab.save_appliance(Appliance(
             id=identifier, title=title, symbol=existing.symbol if existing else "bolt",
-            minutes=entry.minutes, phase_count=entry.phase_count, portable=entry.portable, archived=entry.archived,
+            minutes=entry.minutes, phase_count=phase_count,
+            portable=entry.portable, archived=entry.archived, connected_phases=connected_phases,
         ), time.time())
         return {"ok": True}
 

@@ -1,5 +1,11 @@
 # Ändringar
 
+## 0.10.50
+
+- Ägaren kan ange maskinens anslutning till L1–L3 separat från den observerade
+  lastökningen. En avvikelse pausar start- och fasflyttsråd; efter ett ändrat
+  fasval lär sig profilen från nya körningar. Historiken finns kvar.
+
 ## 0.10.49
 
 - Ägaren kan lägga till, redigera och arkivera maskiner i appen utan att
