@@ -176,9 +176,18 @@ class Store:
                 analysis TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_machine_runs_start ON machine_runs(start DESC);
+            CREATE TABLE IF NOT EXISTS machine_catalog (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                minutes INTEGER NOT NULL,
+                phase_count INTEGER,
+                portable INTEGER NOT NULL,
+                archived INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS machine_samples (
                 at INTEGER PRIMARY KEY,
-                l1 REAL, l2 REAL, l3 REAL, watts REAL
+                l1 REAL, l2 REAL, l3 REAL, watts REAL, ev_watts REAL
             );
             CREATE TABLE IF NOT EXISTS presence (
                 person TEXT PRIMARY KEY,
@@ -316,6 +325,9 @@ class Store:
             )
         # Migration for databases created before apns_env existed.
         columns = {row["name"] for row in self._db.execute("PRAGMA table_info(devices)")}
+        sample_columns = {row["name"] for row in self._db.execute("PRAGMA table_info(machine_samples)")}
+        if "ev_watts" not in sample_columns:
+            self._db.execute("ALTER TABLE machine_samples ADD COLUMN ev_watts REAL")
         if "apns_env" not in columns:
             self._db.execute(
                 "ALTER TABLE devices ADD COLUMN apns_env TEXT NOT NULL DEFAULT 'production'"
@@ -370,6 +382,20 @@ class Store:
         self._migrate_people()
         self._db.commit()
 
+    def machine_catalog(self) -> list[dict]:
+        return [dict(row) for row in self._db.execute("SELECT * FROM machine_catalog ORDER BY rowid")]
+
+    def save_machine(self, appliance: dict) -> None:
+        self._db.execute(
+            """INSERT INTO machine_catalog (id,title,symbol,minutes,phase_count,portable,archived)
+               VALUES (:id,:title,:symbol,:minutes,:phase_count,:portable,:archived)
+               ON CONFLICT(id) DO UPDATE SET title=excluded.title, symbol=excluded.symbol,
+                   minutes=excluded.minutes, phase_count=excluded.phase_count,
+                   portable=excluded.portable, archived=excluded.archived""",
+            appliance,
+        )
+        self._db.commit()
+
     def machine_runs(self, since: float) -> list[dict]:
         return [dict(row) for row in self._db.execute(
             "SELECT id, machine, start, \"end\", source, ended, analysis FROM machine_runs "
@@ -396,17 +422,18 @@ class Store:
         self._db.commit()
         return self.machine_run(identifier)
 
-    def machine_auto_run(self) -> dict | None:
+    def machine_auto_run(self, machine: str = "dishwasher") -> dict | None:
         row = self._db.execute(
-            "SELECT * FROM machine_runs WHERE source='auto' AND ended=0 ORDER BY start DESC LIMIT 1",
+            "SELECT * FROM machine_runs WHERE source='auto' AND machine=? AND ended=0 ORDER BY start DESC LIMIT 1",
+            (machine,),
         ).fetchone()
         return dict(row) if row else None
 
-    def start_machine_auto(self, identifier: str, start: float, end: float) -> None:
+    def start_machine_auto(self, identifier: str, start: float, end: float, machine: str = "dishwasher") -> None:
         candidate = self._db.execute(
-            "SELECT id,start FROM machine_runs WHERE machine='dishwasher' AND source='manual' "
+            "SELECT id,start FROM machine_runs WHERE machine=? AND source='manual' "
             "AND hidden=0 AND start BETWEEN ? AND ? ORDER BY ABS(start-?) LIMIT 1",
-            (start - 300, start + 120, start),
+            (machine, start - 300, start + 120, start),
         ).fetchone()
         if candidate:
             prev = self.machine_run(candidate["id"])
@@ -417,8 +444,8 @@ class Store:
             )
         else:
             self._db.execute(
-                'INSERT INTO machine_runs (id,machine,start,"end",source,ended) VALUES (?,\'dishwasher\',?,?,\'auto\',0)',
-                (identifier, start, end),
+                'INSERT INTO machine_runs (id,machine,start,"end",source,ended) VALUES (?,?,?,?,\'auto\',0)',
+                (identifier, machine, start, end),
             )
         self._invalidate_machine_analysis(start, end)
         self._db.commit()
@@ -448,8 +475,9 @@ class Store:
         self._db.execute("UPDATE machine_runs SET hidden=1 WHERE id=?", (identifier,))
         self._db.commit()
 
-    def add_machine_sample(self, at: float, amps: list, watts: float | None) -> None:
-        self._db.execute("INSERT OR REPLACE INTO machine_samples VALUES (?,?,?,?,?)", (int(at), *amps, watts))
+    def add_machine_sample(self, at: float, amps: list, watts: float | None, ev_watts: float | None = None) -> None:
+        self._db.execute("INSERT OR REPLACE INTO machine_samples VALUES (?,?,?,?,?,?)",
+                         (int(at), *amps, watts, ev_watts))
         self._db.commit()
 
     def machine_samples(self, start: float, end: float) -> list[dict]:

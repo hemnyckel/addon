@@ -27,14 +27,14 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from httpx import HTTPError
-from pydantic import BaseModel, FiniteFloat, StrictBool
+from pydantic import BaseModel, Field, FiniteFloat, StrictBool
 
 from . import __version__, avatar, energy, live, proximity, waste
 from .apns import ApnsClient
 from .config import Config, Door, load_config, normalize_env
 from .events import _to_epoch, from_ha, garage_arrival, garage_departure
 from .ha import HaClient
-from .machines import APPLIANCES, MachineLab
+from .machines import Appliance, MachineLab, MAX_MACHINES, MAX_WINDOW_MINUTES
 from .mqtt import MqttBridge
 from .phases import PhaseMeter, PhaseWindow
 from .store import EVENTS_MAX, Store
@@ -58,6 +58,14 @@ class MachineRevision(BaseModel):
 
 class MachineToggle(BaseModel):
     enabled: StrictBool
+
+
+class MachineEntry(BaseModel):
+    title: str = Field(max_length=48)
+    minutes: int = Field(ge=1, le=MAX_WINDOW_MINUTES)
+    phase_count: int | None = Field(default=None, ge=1, le=3)
+    portable: StrictBool = False
+    archived: StrictBool = False
 
 
 # How long APNs should keep trying to deliver an alert (seconds).
@@ -2878,8 +2886,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     @api.post("/energy/machines")
     async def mark_machine(mark: MachineMark, _: dict = Depends(machine_member)) -> dict:
         now = time.time()
-        appliance = APPLIANCES.get(mark.machine)
-        if appliance is None or not now - 7 * 86400 <= mark.start <= now + 60:
+        appliance = state.machine_lab.catalog().get(mark.machine)
+        if appliance is None or appliance.archived or not now - 7 * 86400 <= mark.start <= now + 60:
             raise HTTPException(422, "Unknown machine or start outside the last week")
         result = state.machine_lab.mark(mark.id.hex, appliance, min(now, mark.start), now)
         return {"ok": True, "id": result["id"]}
@@ -2898,6 +2906,36 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         state.machine_lab.set_alert(device["id"], payload.enabled)
         return {"ok": True}
 
+    @api.put("/energy/machines/ev-auto")
+    async def machine_ev_auto(payload: MachineToggle, device: dict = Depends(machine_member)) -> dict:
+        if device.get("role") != "owner":
+            raise HTTPException(403, "Owner only")
+        if payload.enabled and not state.machine_lab.ev_auto_available:
+            raise HTTPException(409, "Wall Connector telemetry not configured")
+        state.machine_lab.set_ev_auto(payload.enabled, time.time())
+        return {"ok": True}
+
+    @api.put("/energy/machines/catalog/{identifier}")
+    async def save_machine_entry(identifier: str, entry: MachineEntry, device: dict = Depends(machine_member)) -> dict:
+        if device.get("role") != "owner":
+            raise HTTPException(403, "Owner only")
+        catalog = state.machine_lab.catalog()
+        existing = catalog.get(identifier)
+        if not existing and not re.fullmatch(r"custom_[a-f0-9]{32}", identifier):
+            raise HTTPException(422, "Invalid machine id")
+        if not existing and len(catalog) >= MAX_MACHINES:
+            raise HTTPException(409, "Machine list is full")
+        title = " ".join(entry.title.split())
+        if not title or any(not char.isprintable() for char in title):
+            raise HTTPException(422, "Invalid machine name")
+        if any(identifier != item.id and title.casefold() == item.title.casefold() for item in catalog.values()):
+            raise HTTPException(409, "Machine name is already in use")
+        state.machine_lab.save_appliance(Appliance(
+            id=identifier, title=title, symbol=existing.symbol if existing else "bolt",
+            minutes=entry.minutes, phase_count=entry.phase_count, portable=entry.portable, archived=entry.archived,
+        ), time.time())
+        return {"ok": True}
+
     @api.put("/energy/machines/{identifier}")
     async def revise_machine(identifier: uuid.UUID, edit: MachineRevision,
                              _: dict = Depends(machine_member)) -> dict:
@@ -2905,8 +2943,10 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         now = time.time()
         if run["source"] == "auto":
             raise HTTPException(409, "A detected run cannot be edited")
-        if (edit.machine not in APPLIANCES or not now - 7 * 86400 <= edit.start <= now + 60
-                or not 1 <= edit.end - edit.start <= 6 * 3600):
+        appliance = state.machine_lab.catalog().get(edit.machine)
+        if (appliance is None or (appliance.archived and edit.machine != run["machine"])
+                or not now - 7 * 86400 <= edit.start <= now + 60
+                or not 1 <= edit.end - edit.start <= MAX_WINDOW_MINUTES * 60):
             raise HTTPException(422, "Invalid machine or time window")
         state.store.revise_machine(run["id"], edit.machine, min(now, edit.start), edit.end, now)
         return {"ok": True}

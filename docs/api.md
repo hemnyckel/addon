@@ -796,6 +796,21 @@ diskmaskinssensor i watt i `dishwasher_power_entity`. Ägaren kan slå på
 avläsningen med `PUT /api/energy/machines/auto` (`{"enabled":true}`).
 `PUT /api/energy/machines/alert` sätter motsvarande aviseringsval per telefon.
 
+Ägaren använder `PUT /api/energy/machines/catalog/{id}` för att lägga till
+eller redigera (`title`, `minutes`, `phase_count` eller `null`, `portable`,
+`archived`). Nya id:n är `custom_` följt av ett UUID som 32 gemena hextecken.
+Arkivering döljer startvalet, men samma id och namn kan fortfarande visas i
+historiken. Det angivna antalet faser är skilt från `observed_phases`.
+
+Med `wall_connector_entity_prefix: tesla_wall_connector` läses laddboxens
+`vehicle_connected` och `contactor_closed` från binära givare, samt `total_power`
+(kW) och `phase_a_current`/`phase_b_current`/`phase_c_current` (A) från sensorer
+med samma prefix. `wall_connector` i översikten innehåller status, watt och
+A/B/C i boxens egen ordning. Endast ägaren kan slå på automatisk loggning av
+aktiva laddpass via `PUT /api/energy/machines/ev-auto` (`{"enabled":true}`).
+Automatiken börjar efter tre positiva prover och avslutar efter en minut
+utan bekräftad laddning; otillgänglig telemetri räknas inte som avslut.
+
 ## Proximity unlock
 
 The door node hands the phone a signed, single-use offer over BLE. The phone

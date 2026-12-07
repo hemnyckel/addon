@@ -1,5 +1,13 @@
 # Ändringar
 
+## 0.10.49
+
+- Ägaren kan lägga till, redigera och arkivera maskiner i appen utan att
+  förlora körningar. Spishällens två faser och laddboxens tre behandlas som
+  flerfaslaster. Dammsugare, torkskåp och Wall Connector ingår i grundlistan.
+- Visa kabelstatus, aktiv laddning, effekt och A/B/C från Wall Connector i HA.
+  Automatisk loggning av laddpass kan slås på separat.
+
 ## 0.10.48
 
 - Frivillig delad maskinhistorik i Energi: markera starter, jämför körningar och

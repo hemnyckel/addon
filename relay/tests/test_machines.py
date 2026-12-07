@@ -7,6 +7,7 @@ from app.config import Config
 from app.main import create_app
 from app.machines import APPLIANCES, MachineLab, _analyse, _profile
 from app.store import Store
+from app.wall_connector import _status
 
 
 def samples(start=1000, end=1300):
@@ -32,6 +33,52 @@ def test_delayed_heat_and_replay_use_matched_readings():
     assert _profile(APPLIANCES["dryer"], runs[:2], [4, 14, 3], 20)["status"] == "learning"
     assert _profile(APPLIANCES["dryer"], runs, [4, None, 3], 20)["status"] == "offline"
     assert _analyse(rows[:30], 1000, 1300, 20)["quality"] == "missing"
+
+
+def test_multiphase_requires_evidence_on_each_phase_and_never_replays_one_leg():
+    hob = APPLIANCES["hob"]
+    amps = [4, 14, 3]
+    primary = _analyse(samples(), 1000, 1300, 20)
+    one_phase = {"analysis": primary, "active": False}
+    profile = _profile(hob, [one_phase] * 4, amps, 20)
+    assert profile["status"] == "partial"
+    assert profile["prediction"] is None and profile["replay"] is None
+
+    left = {"analysis": primary | {"delta": [7, 5, 0.1], "phase": 0}, "active": False}
+    right = {"analysis": primary | {"delta": [5, 7, 0.1], "phase": 1}, "active": False}
+    profile = _profile(hob, [left, right, left, one_phase], amps, 20)
+    assert profile["observed_phases"] == (0, 1)
+    assert profile["prediction"] == [11, 21, 3.1] and profile["replay"] is None
+    portable = _profile(APPLIANCES["vacuum"], [one_phase] * 3, amps, 20)
+    assert portable["replay"] is None
+
+
+def test_wall_connector_distinguishes_plugged_from_charging_and_logs_continuous_sessions(tmp_path):
+    assert _status("on", "off", 2) == "plugged"
+    assert _status("on", "on", None) == "connected_unknown"
+    assert _status("on", "on", 7300) == "charging"
+    assert _status("off", "off", 1) == "disconnected"
+    assert _status(None, None, None) == "unknown"
+    store = Store(tmp_path)
+    lab = MachineLab(Config(), None, store, None)
+    for now in range(1000, 1020, 5):
+        lab._observe_ev(now, "plugged")
+    assert store.machine_auto_run("ev") is None
+    lab._observe_ev(1030, "charging")
+    lab._observe_ev(1035, "charging")
+    assert store.machine_auto_run("ev") is None
+    lab._observe_ev(1040, "charging")
+    assert store.machine_auto_run("ev")["start"] == 1030
+    dish_id = uuid.uuid4().hex
+    store.start_machine_auto(dish_id, 1050, 2000)
+    for now in range(1110, 1200, 5):
+        lab._observe_ev(now, "unknown")
+    assert store.machine_auto_run("ev") is not None
+    for now in range(1200, 1260, 5):
+        lab._observe_ev(now, "plugged")
+    assert store.machine_auto_run("ev") is None
+    assert store.machine_auto_run()["id"] == dish_id
+    assert next(run for run in store.machine_runs(0) if run["machine"] == "ev")["end"] == 1200
 
 
 def test_dishwasher_requires_sustained_power_and_merges_manual_mark(tmp_path):
@@ -128,3 +175,32 @@ def test_household_can_mark_and_correct_but_only_owner_can_enable_auto(tmp_path)
         assert client.get(path, headers=owner).json()["runs"][0]["machine"] == "dryer"
         assert client.delete(endpoint, headers=user).status_code == 200
         assert client.get(path, headers=owner).json()["runs"] == []
+
+
+def test_owner_catalog_edits_preserve_family_history_and_hide_archived_entries(tmp_path):
+    cfg = Config(data_dir=str(tmp_path), machine_lab_enabled=True, wall_connector_entity_prefix="box",
+                 phase_current_entities=["sensor.l1", "sensor.l2", "sensor.l3"])
+    app = create_app(cfg)
+    for role in ("owner", "user", "guest"):
+        app.state.hmk.store.add_device(role, role, role=role)
+    with TestClient(app) as client:
+        user = {"Authorization": "Bearer user"}
+        owner = {"Authorization": "Bearer owner"}
+        path = "/api/energy/machines"
+        assert client.put(path + "/ev-auto", headers=user, json={"enabled": True}).status_code == 403
+        assert client.put(path + "/ev-auto", headers=owner, json={"enabled": True}).status_code == 200
+        default = client.get(path, headers=user).json()
+        ev = next(item for item in default["appliances"] if item["id"] == "ev")
+        assert default["wall_connector"]["status"] == "unknown" and ev["phase_count"] == 3
+        identifier = "custom_" + uuid.uuid4().hex
+        uri = path + "/catalog/" + identifier
+        entry = {"title": "Dammsugare – kök", "minutes": 30, "phase_count": 1}
+        assert client.put(uri, headers=user, json=entry).status_code == 403
+        assert client.put(uri, headers=owner, json=entry).status_code == 200
+        mark = {"id": str(uuid.uuid4()), "machine": identifier, "start": time.time() - 150}
+        assert client.post(path, headers=user, json=mark).status_code == 200
+        assert client.put(uri, headers=owner, json=entry | {"archived": True}).status_code == 200
+        board = client.get(path, headers=user).json()
+        assert any(p["id"] == identifier and p["archived"] for p in board["appliances"])
+        assert board["runs"][0]["machine"] == identifier
+        assert client.post(path, headers=user, json=mark | {"id": str(uuid.uuid4())}).status_code == 422

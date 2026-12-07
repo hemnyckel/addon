@@ -92,6 +92,7 @@ class Config:
     phase_current_estimated: bool = False
     machine_lab_enabled: bool = False
     dishwasher_power_entity: str = ""
+    wall_connector_entity_prefix: str = ""
     # Wi-Fi as a second opinion on "at home": the phones' own network readings,
     # read from Home Assistant (a router's device_tracker, or the companion
     # app's SSID/BSSID sensors). It can only ever *add* a home - a Wi-Fi that
@@ -292,6 +293,7 @@ def load_config() -> Config:
         phase_current_estimated=_bool(pick("HEMNYCKEL_PHASE_CURRENT_ESTIMATED", "phase_current_estimated", "false")),
         machine_lab_enabled=_bool(pick("HEMNYCKEL_MACHINE_LAB_ENABLED", "machine_lab_enabled", "false")),
         dishwasher_power_entity=pick("HEMNYCKEL_DISHWASHER_POWER_ENTITY", "dishwasher_power_entity"),
+        wall_connector_entity_prefix=pick("HEMNYCKEL_WALL_CONNECTOR_ENTITY_PREFIX", "wall_connector_entity_prefix"),
         wifi_enabled=_bool(pick("HEMNYCKEL_WIFI_ENABLED", "wifi_enabled", "true")),
         home_ssids=_csv(pick("HEMNYCKEL_HOME_SSIDS", "home_ssids", "")),
         home_bssids=_csv(pick("HEMNYCKEL_HOME_BSSIDS", "home_bssids", "")),

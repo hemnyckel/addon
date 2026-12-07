@@ -89,10 +89,7 @@ class PhaseMeter:
             return self._live
 
     async def read_sensor(self, entity: str, unit: str) -> float | None:
-        try:
-            state = await self.ha.entity_details(entity, timeout=3.0)
-        except (HTTPError, ValueError):
-            return None
+        state = await self.read_entity(entity)
         # En mätare kan rapportera samma tal länge. Portalens last_updated
         # visar senaste ändring, inte telegramtid. Mätaren signalerar själv
         # bortfall som unavailable/unknown; de värdena blir aldrig 0 A.
@@ -105,6 +102,12 @@ class PhaseMeter:
         except (KeyError, ValueError, TypeError):
             return None
         return value if math.isfinite(value) and 0 <= value <= 50_000 else None
+
+    async def read_entity(self, entity: str) -> dict[str, Any] | None:
+        try:
+            return await self.ha.entity_details(entity, timeout=3.0)
+        except (HTTPError, ValueError):
+            return None
 
     async def history(self, window: PhaseWindow) -> dict[str, Any] | None:
         count, step = window.layout
