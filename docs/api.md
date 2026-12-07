@@ -778,6 +778,24 @@ Recorder, med `state_class: measurement` för 24 h och 7 dagar. Sätt
 delat med spänning. Huvudsäkring och jämförelsemål konfigureras med
 `phase_main_fuse_amps` respektive `phase_goal_amps`.
 
+## Maskinloggen
+
+Parkopplade ägare och familjemedlemmar kan läsa `GET /api/energy/machines`.
+Svaret innehåller maskinlistan, senaste körningarna, kvalitet, uppskattade
+lastprofiler och individuellt aviseringsval. Körningarna innehåller inga
+personnamn. `POST` på samma sökväg markerar start med `id` (UUID för säker
+omförsökning), `machine` och `start` (epochsekunder). `PUT /…/machines/{id}`
+rättar `machine`, `start` och `end` för en manuell körning. `DELETE` tar bort
+en markering. Givarstyrda tider går att ta bort, men inte att redigera.
+
+Aktivera add-on-alternativet `machine_lab_enabled` med tre fasgivare
+konfigurerade. Reläet samplar faserna var femte sekund för att kunna rätta
+starter i efterhand. Råproven sparas lokalt i sju dagar; körningarna och deras
+sammanfattningar visas i 30 dagar. För automatisk loggning anger man en
+diskmaskinssensor i watt i `dishwasher_power_entity`. Ägaren kan slå på
+avläsningen med `PUT /api/energy/machines/auto` (`{"enabled":true}`).
+`PUT /api/energy/machines/alert` sätter motsvarande aviseringsval per telefon.
+
 ## Proximity unlock
 
 The door node hands the phone a signed, single-use offer over BLE. The phone

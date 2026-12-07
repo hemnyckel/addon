@@ -165,6 +165,21 @@ class Store:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS machine_runs (
+                id TEXT PRIMARY KEY,
+                machine TEXT NOT NULL,
+                start REAL NOT NULL,
+                "end" REAL NOT NULL,
+                source TEXT NOT NULL,
+                ended INTEGER NOT NULL,
+                hidden INTEGER NOT NULL DEFAULT 0,
+                analysis TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_machine_runs_start ON machine_runs(start DESC);
+            CREATE TABLE IF NOT EXISTS machine_samples (
+                at INTEGER PRIMARY KEY,
+                l1 REAL, l2 REAL, l3 REAL, watts REAL
+            );
             CREATE TABLE IF NOT EXISTS presence (
                 person TEXT PRIMARY KEY,
                 state TEXT NOT NULL,
@@ -353,6 +368,116 @@ class Store:
         # Backfill an identity for every name the relay already knows, so an
         # install that predates avatars gets ids without losing its people.
         self._migrate_people()
+        self._db.commit()
+
+    def machine_runs(self, since: float) -> list[dict]:
+        return [dict(row) for row in self._db.execute(
+            "SELECT id, machine, start, \"end\", source, ended, analysis FROM machine_runs "
+            "WHERE hidden=0 AND start>=? ORDER BY start DESC LIMIT 300", (since,),
+        )]
+
+    def machine_run(self, identifier: str) -> dict | None:
+        row = self._db.execute("SELECT * FROM machine_runs WHERE id=?", (identifier,)).fetchone()
+        return dict(row) if row else None
+
+    def _invalidate_machine_analysis(self, start: float, end: float) -> None:
+        # Apparater i samma fönster, inklusive baslinjen, kan ha påverkat varandra.
+        self._db.execute(
+            'UPDATE machine_runs SET analysis=NULL WHERE "end">? AND start<?',
+            (start, end + 120),
+        )
+
+    def add_machine_run(self, identifier: str, machine: str, start: float, end: float, now: float) -> dict:
+        self._invalidate_machine_analysis(start, end)
+        self._db.execute(
+            'INSERT INTO machine_runs (id,machine,start,"end",source,ended) VALUES (?,?,?,?,?,?)',
+            (identifier, machine, start, end, "manual", int(end <= now)),
+        )
+        self._db.commit()
+        return self.machine_run(identifier)
+
+    def machine_auto_run(self) -> dict | None:
+        row = self._db.execute(
+            "SELECT * FROM machine_runs WHERE source='auto' AND ended=0 ORDER BY start DESC LIMIT 1",
+        ).fetchone()
+        return dict(row) if row else None
+
+    def start_machine_auto(self, identifier: str, start: float, end: float) -> None:
+        candidate = self._db.execute(
+            "SELECT id,start FROM machine_runs WHERE machine='dishwasher' AND source='manual' "
+            "AND hidden=0 AND start BETWEEN ? AND ? ORDER BY ABS(start-?) LIMIT 1",
+            (start - 300, start + 120, start),
+        ).fetchone()
+        if candidate:
+            prev = self.machine_run(candidate["id"])
+            self._invalidate_machine_analysis(prev["start"], prev["end"])
+            self._db.execute(
+                'UPDATE machine_runs SET start=?,"end"=?,source=\'auto\',ended=0 WHERE id=?',
+                (start, end, candidate["id"]),
+            )
+        else:
+            self._db.execute(
+                'INSERT INTO machine_runs (id,machine,start,"end",source,ended) VALUES (?,\'dishwasher\',?,?,\'auto\',0)',
+                (identifier, start, end),
+            )
+        self._invalidate_machine_analysis(start, end)
+        self._db.commit()
+
+    def finish_machine_auto(self, identifier: str, end: float, *, complete: bool) -> None:
+        run = self.machine_run(identifier)
+        self._invalidate_machine_analysis(run["start"], run["end"])
+        self._db.execute(
+            'UPDATE machine_runs SET "end"=?, ended=? WHERE id=?',
+            (max(end, run["start"] + 1), 1 if complete else -1, identifier),
+        )
+        self._db.commit()
+
+    def revise_machine(self, identifier: str, machine: str, start: float, end: float, now: float) -> None:
+        run = self.machine_run(identifier)
+        self._invalidate_machine_analysis(run["start"], run["end"])
+        self._invalidate_machine_analysis(start, end)
+        self._db.execute(
+            'UPDATE machine_runs SET machine=?,start=?,"end"=?,ended=? WHERE id=?',
+            (machine, start, end, int(end <= now), identifier),
+        )
+        self._db.commit()
+
+    def hide_machine(self, identifier: str) -> None:
+        run = self.machine_run(identifier)
+        self._invalidate_machine_analysis(run["start"], run["end"])
+        self._db.execute("UPDATE machine_runs SET hidden=1 WHERE id=?", (identifier,))
+        self._db.commit()
+
+    def add_machine_sample(self, at: float, amps: list, watts: float | None) -> None:
+        self._db.execute("INSERT OR REPLACE INTO machine_samples VALUES (?,?,?,?,?)", (int(at), *amps, watts))
+        self._db.commit()
+
+    def machine_samples(self, start: float, end: float) -> list[dict]:
+        return [dict(row) for row in self._db.execute(
+            "SELECT * FROM machine_samples WHERE at>=? AND at<? ORDER BY at", (start, end),
+        )]
+
+    def machines_to_analyse(self, until: float) -> list[dict]:
+        return [dict(row) for row in self._db.execute(
+            'SELECT * FROM machine_runs WHERE "end"<=? AND hidden=0 AND analysis IS NULL AND (source=\'manual\' OR ended!=0) '
+            'ORDER BY start DESC LIMIT 4', (until,),
+        )]
+
+    def machine_overlap(self, identifier: str, start: float, end: float) -> bool:
+        return self._db.execute(
+            'SELECT 1 FROM machine_runs WHERE id!=? AND (hidden=0 OR source=\'auto\') AND start<? AND "end">? LIMIT 1',
+            (identifier, end, start),
+        ).fetchone() is not None
+
+    def set_machine_analysis(self, identifier: str, analysis: dict) -> None:
+        self._db.execute(
+            "UPDATE machine_runs SET analysis=? WHERE id=?", (json.dumps(analysis), identifier),
+        )
+        self._db.commit()
+
+    def prune_machines(self, runs_before: float, samples_before: float) -> None:
+        self._db.execute('DELETE FROM machine_runs WHERE "end"<?', (runs_before,))
+        self._db.execute("DELETE FROM machine_samples WHERE at<?", (samples_before,))
         self._db.commit()
 
     def _migrate_people(self) -> None:

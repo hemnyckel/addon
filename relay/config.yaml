@@ -1,5 +1,5 @@
 name: "Hemnyckel"
-version: "0.10.47"
+version: "0.10.48"
 slug: "hemnyckel"
 description: "Hemnyckel-reläet: lokala låshändelser till Apple-notiser, och appens åtgärder tillbaka till Home Assistant."
 url: "https://github.com/hemnyckel/addon"
@@ -57,6 +57,8 @@ options:
   phase_main_fuse_amps: 25
   phase_goal_amps: 20
   phase_current_estimated: false
+  machine_lab_enabled: false
+  dishwasher_power_entity: ""
   # WiFi som extra hemma-bekräftelse. Reläet läser telefonernas nätverk ur
   # Home Assistant: en routers device_tracker (source_type: router) och/eller
   # companion-appens SSID/BSSID-sensor. Det kan bara lägga till ett "hemma",
@@ -118,6 +120,8 @@ schema:
   phase_main_fuse_amps: int(1,250)
   phase_goal_amps: int(1,250)
   phase_current_estimated: bool
+  machine_lab_enabled: bool
+  dishwasher_power_entity: str
   wifi_enabled: bool
   home_ssids: str
   home_bssids: str

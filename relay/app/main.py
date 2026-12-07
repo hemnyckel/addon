@@ -27,12 +27,14 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from httpx import HTTPError
+from pydantic import BaseModel, FiniteFloat, StrictBool
 
 from . import __version__, avatar, energy, live, proximity, waste
 from .apns import ApnsClient
 from .config import Config, Door, load_config, normalize_env
 from .events import _to_epoch, from_ha, garage_arrival, garage_departure
 from .ha import HaClient
+from .machines import APPLIANCES, MachineLab
 from .mqtt import MqttBridge
 from .phases import PhaseMeter, PhaseWindow
 from .store import EVENTS_MAX, Store
@@ -40,6 +42,23 @@ from .warm import StreamWarmer
 from .wifi import HomeWifi
 
 _LOGGER = logging.getLogger("hemnyckel")
+
+
+class MachineMark(BaseModel):
+    id: uuid.UUID
+    machine: str
+    start: FiniteFloat
+
+
+class MachineRevision(BaseModel):
+    machine: str
+    start: FiniteFloat
+    end: FiniteFloat
+
+
+class MachineToggle(BaseModel):
+    enabled: StrictBool
+
 
 # How long APNs should keep trying to deliver an alert (seconds).
 _ALERT_TTL = 3600
@@ -594,6 +613,7 @@ class State:
         # is the moment that becomes untrue, and this republishes the facts.
         self.ha = HaClient(cfg, self.on_ha_event, on_connected=self.on_ha_connected)
         self.phase_meter = PhaseMeter(cfg, self.ha)
+        self.machine_lab = MachineLab(cfg, self.phase_meter, self.store, self.push_phase_limit)
         # Håller en tittad kameraström varm en stund efter sista blicken.
         self.warmer = StreamWarmer(self)
         # Who owns which Wi-Fi entity in Home Assistant, rebuilt when the
@@ -1413,6 +1433,32 @@ class State:
                 self.store.disable_apns(device["id"])
 
         await asyncio.gather(*(deliver(device) for device in targets))
+
+    async def push_phase_limit(self, phase: int, amps: float) -> None:
+        goal = self.cfg.phase_goal_amps
+        prefix = "Uppskattad belastning" if self.cfg.phase_current_estimated else "Belastning"
+        reading = f"{amps:.1f}".replace(".", ",")
+        payload = {
+            "aps": {"alert": {
+                "title": f"L{phase + 1} över målet på {goal} A",
+                "body": f"{prefix}: {reading} A på L{phase + 1}. Se vilka laster som är igång i Energi.",
+            }, "sound": "default"},
+            "energy": "phase_limit",
+        }
+
+        async def deliver(device: Row) -> None:
+            async with self._send_sem:
+                result = await self.apns.send(
+                    device["apns_token"], payload,
+                    env=normalize_env(device["apns_env"] or self.cfg.apns_env),
+                    expiration=int(time.time()) + 120, collapse_id=f"phase-limit-{phase}",
+                )
+            if result.invalidate_token:
+                self.store.disable_apns(device["id"])
+
+        await asyncio.gather(*(deliver(device) for device in self.store.devices()
+                               if device["role"] in ("owner", "user") and device["apns_token"]
+                               and self.machine_lab.alert_enabled(device["id"])))
 
     async def _sync_energy_activity(self, plan: dict[str, Any], now: float) -> None:
         """Run one Live Activity for the day's cheapest window, on time.
@@ -2781,6 +2827,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         await state.mqtt.start()
         task = asyncio.create_task(state.ha.run())
         energy_task = asyncio.create_task(state.run_energy()) if cfg.energy_enabled else None
+        machine_task = asyncio.create_task(state.machine_lab.run()) if state.machine_lab.enabled else None
         waste_task = asyncio.create_task(state.run_waste())
         alert_task = asyncio.create_task(state.run_open_alerts())
         revoke_task = asyncio.create_task(state.run_guest_revocations())
@@ -2793,6 +2840,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         task.cancel()
         if energy_task is not None:
             energy_task.cancel()
+        if machine_task is not None:
+            machine_task.cancel()
+            await asyncio.gather(machine_task, return_exceptions=True)
         waste_task.cancel()
         alert_task.cancel()
         state.cancel_live_ends()
@@ -2806,6 +2856,67 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     # The API lives under /api (as the app and docs expect); /health stays at the
     # root so the add-on and proxies can probe it directly.
     api = APIRouter(prefix="/api")
+
+    async def machine_member(device: dict = Depends(require_device)) -> dict:
+        if device.get("role") not in ("owner", "user"):
+            raise HTTPException(403, "Household members only")
+        if not state.machine_lab.enabled:
+            raise HTTPException(404, "Machine lab not enabled")
+        return device
+
+    def known_machine(identifier: uuid.UUID) -> dict:
+        run = state.store.machine_run(identifier.hex)
+        if not run or run["hidden"]:
+            raise HTTPException(404, "Machine run not found")
+        return run
+
+    @api.get("/energy/machines")
+    async def machine_overview(response: Response, device: dict = Depends(machine_member)) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        return await state.machine_lab.overview(device["id"], time.time())
+
+    @api.post("/energy/machines")
+    async def mark_machine(mark: MachineMark, _: dict = Depends(machine_member)) -> dict:
+        now = time.time()
+        appliance = APPLIANCES.get(mark.machine)
+        if appliance is None or not now - 7 * 86400 <= mark.start <= now + 60:
+            raise HTTPException(422, "Unknown machine or start outside the last week")
+        result = state.machine_lab.mark(mark.id.hex, appliance, min(now, mark.start), now)
+        return {"ok": True, "id": result["id"]}
+
+    @api.put("/energy/machines/auto")
+    async def machine_auto(payload: MachineToggle, device: dict = Depends(machine_member)) -> dict:
+        if device.get("role") != "owner":
+            raise HTTPException(403, "Owner only")
+        if payload.enabled and not state.machine_lab.auto_available:
+            raise HTTPException(409, "Dishwasher power meter not configured")
+        state.machine_lab.set_auto(payload.enabled, time.time())
+        return {"ok": True}
+
+    @api.put("/energy/machines/alert")
+    async def machine_alert(payload: MachineToggle, device: dict = Depends(machine_member)) -> dict:
+        state.machine_lab.set_alert(device["id"], payload.enabled)
+        return {"ok": True}
+
+    @api.put("/energy/machines/{identifier}")
+    async def revise_machine(identifier: uuid.UUID, edit: MachineRevision,
+                             _: dict = Depends(machine_member)) -> dict:
+        run = known_machine(identifier)
+        now = time.time()
+        if run["source"] == "auto":
+            raise HTTPException(409, "A detected run cannot be edited")
+        if (edit.machine not in APPLIANCES or not now - 7 * 86400 <= edit.start <= now + 60
+                or not 1 <= edit.end - edit.start <= 6 * 3600):
+            raise HTTPException(422, "Invalid machine or time window")
+        state.store.revise_machine(run["id"], edit.machine, min(now, edit.start), edit.end, now)
+        return {"ok": True}
+
+    @api.delete("/energy/machines/{identifier}")
+    async def remove_machine(identifier: uuid.UUID, _: dict = Depends(machine_member)) -> dict:
+        run = state.store.machine_run(identifier.hex)
+        if run and not run["hidden"]:
+            state.store.hide_machine(run["id"])
+        return {"ok": True}
 
     @api.get("/health")
     async def health() -> dict[str, Any]:

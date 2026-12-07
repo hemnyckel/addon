@@ -76,7 +76,7 @@ class PhaseMeter:
         async with self._live_lock:
             if self._live and time.time() - self._live["at"] < 1:
                 return self._live
-            states = await asyncio.gather(*(self._read_current(entity)
+            states = await asyncio.gather(*(self.read_sensor(entity, "A")
                                             for entity in self.cfg.phase_current_entities))
             self._live = {
                 "enabled": True,
@@ -88,7 +88,7 @@ class PhaseMeter:
             }
             return self._live
 
-    async def _read_current(self, entity: str) -> float | None:
+    async def read_sensor(self, entity: str, unit: str) -> float | None:
         try:
             state = await self.ha.entity_details(entity, timeout=3.0)
         except (HTTPError, ValueError):
@@ -96,9 +96,15 @@ class PhaseMeter:
         # En mätare kan rapportera samma tal länge. Portalens last_updated
         # visar senaste ändring, inte telegramtid. Mätaren signalerar själv
         # bortfall som unavailable/unknown; de värdena blir aldrig 0 A.
-        if not state or state.get("attributes", {}).get("unit_of_measurement") != "A":
+        if not state or state.get("attributes", {}).get("unit_of_measurement") != unit:
             return None
-        return _amps(state.get("state"))
+        if unit == "A":
+            return _amps(state.get("state"))
+        try:
+            value = float(state["state"])
+        except (KeyError, ValueError, TypeError):
+            return None
+        return value if math.isfinite(value) and 0 <= value <= 50_000 else None
 
     async def history(self, window: PhaseWindow) -> dict[str, Any] | None:
         count, step = window.layout

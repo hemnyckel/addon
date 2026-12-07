@@ -1,5 +1,11 @@
 # Ändringar
 
+## 0.10.48
+
+- Frivillig delad maskinhistorik i Energi: markera starter, jämför körningar och
+  lär av lastens fasström. Diskmaskinslogg från en separat effektgivare och
+  fasavisering per telefon kan slås på i appen.
+
 ## 0.10.47
 
 - Hemnyckels Energi-flik kan läsa fasström och toppar från elmätarens tre
